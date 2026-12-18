@@ -105,6 +105,9 @@ const ICONS: Record<string, string> = {
   eye: '<path d="M2 9s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z"/><circle cx="9" cy="9" r="2"/>',
   speaker: '<path d="M3 7h3l4-3v10l-4-3H3zM12.5 6.5a3.5 3.5 0 0 1 0 5"/>',
   mute: '<path d="M3 7h3l4-3v10l-4-3H3zM12.5 7l3 4M15.5 7l-3 4"/>',
+  chevron: '<path d="M4.5 7l4.5 4.5L13.5 7"/>',
+  book: '<path d="M2.5 4c2.2-1.1 4.4-1.1 6.5.5 2.1-1.6 4.3-1.6 6.5-.5v10c-2.2-1.1-4.4-1.1-6.5.5-2.1-1.6-4.3-1.6-6.5-.5z"/><path d="M9 4.5v10"/>',
+  snip: '<rect x="2.5" y="3.5" width="13" height="11" rx="1" stroke-dasharray="2.5 2"/>',
 };
 
 export function icon(name: keyof typeof ICONS | string, size = 16, sw = 1.5): SVGSVGElement {

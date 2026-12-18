@@ -11,6 +11,13 @@ export interface Source {
   chapter: string;
   /** Sidecar subtitle files (.srt/.vtt); undefined = not looked for yet. */
   subs?: string[];
+  /** Playable copies for files WebView2 can't decode: video-only (canvas) and with AAC audio (editor). */
+  proxy?: string;
+  proxyAv?: string;
+  /** Copies that had to be re-encoded because the stream itself wouldn't decode. */
+  proxyFixed?: { v?: boolean; av?: boolean };
+  /** "copy" = full length; "preview" = the first 90 s only (damaged stream, canvas). */
+  proxyKind?: 'copy' | 'preview';
 }
 
 /** A rich-text note covering a sub-range of its parent strip (times are absolute, in source seconds). */
@@ -28,7 +35,7 @@ export interface Strip {
   infos: InfoStrip[];
 }
 
-export type NodeKind = 'source' | 'clip' | 'text' | 'image';
+export type NodeKind = 'source' | 'clip' | 'text' | 'image' | 'doc';
 
 export interface GNode {
   id: string;
@@ -47,12 +54,44 @@ export interface GNode {
   name?: string;
   /** Source time a still was captured at. */
   time?: number;
+  /** Document node: id in project.docs. */
+  docId?: string;
+  /** Image snipped from a document: where it came from (to reopen the reader there). */
+  docRef?: DocRef;
   stripId?: string;
   html?: string;
   frameId?: string | null;
   loop?: boolean;
   exploded?: boolean;
   color?: string;
+}
+
+export type DocFormat = 'pdf' | 'epub' | 'cbz';
+
+/** A PDF / EPUB / CBZ registered in a shelf. */
+export interface Doc {
+  id: string;
+  path: string;
+  name: string;
+  format: DocFormat;
+  chapter?: string;
+  cover?: string;
+  coverFailed?: boolean;
+  aspect?: number;
+  pages?: number;
+  progress?: { page?: number; cfi?: string; pct?: number };
+}
+
+/** Enough to open a document in the reader (and say where a snippet came from). */
+export interface DocRef {
+  path: string;
+  name: string;
+  format: DocFormat;
+  docId?: string;
+  shelfId?: string;
+  shelfName?: string;
+  page?: number;
+  cfi?: string;
 }
 
 export interface GLink { id: string; from: string; to: string; color?: string }
@@ -77,7 +116,10 @@ export interface Project {
   id: string;
   name: string;
   created: number;
+  /** "docs" = a document shelf (books, PDFs, comics); default is a video shelf. */
+  kind?: "video" | "docs";
   sources: Record<string, Source>;
+  docs?: Record<string, Doc>;
   strips: Strip[];
   clips: Record<string, ClipRef>;
   graph: {
@@ -99,4 +141,6 @@ export interface ProjectSummary {
   strips: number;
   nodes: number;
   previews: string[];
+  kind?: "video" | "docs";
+  docs?: number;
 }

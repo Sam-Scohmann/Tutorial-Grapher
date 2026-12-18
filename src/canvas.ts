@@ -1,10 +1,12 @@
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { api, fileUrl } from './api';
 import { cueAt, cuesNow, subtitles } from './subs';
+import { canEscalate, ensureProxy, onProxyProgress, playPath } from './playback';
+import { ensureCover } from './reader/covers';
 import { importPaths } from './importer';
 import { makeEditable, richToolbar } from './richtext';
 import { clipKey, store, stripAspect } from './store';
-import type { GFrame, GNode, Project, View } from './types';
+import type { Doc, DocRef, GFrame, GNode, Project, View } from './types';
 import { confirmBox, contextMenu, closeMenu, promptBox, toast, type MenuItem } from './ui';
 import { PALETTE, clamp, dur, h, icon, rafThrottle, uid } from './util';
 
@@ -34,6 +36,13 @@ export class CanvasView {
   el: HTMLElement;
   /** Set by the app: open the marker editor for a source (optionally focusing a strip). */
   onEditMarkers: (sourceId: string, stripId?: string) => void = () => {};
+  /** Set by the app: open a document in the floating reader. */
+  onOpenDoc: (ref: DocRef) => void = () => {};
+  /** Set by the app: show / hide the reader (toolbar button, R). */
+  onToggleReader: () => void = () => {};
+  /** Set by the app: screen rect of the reader window, so snippets land beside it. */
+  readerRect: () => DOMRect | null = () => null;
+  private snipCount = 0;
 
   private world: HTMLElement;
   private svg: SVGSVGElement;
@@ -44,6 +53,7 @@ export class CanvasView {
   private groupBar: HTMLElement;
   private zoomLabel: HTMLElement;
   private playBtn: HTMLElement;
+  private readerBtn!: HTMLElement;
   private mini: HTMLCanvasElement;
   private empty: HTMLElement;
 
@@ -73,9 +83,10 @@ export class CanvasView {
     this.zoomLabel = h('span', { class: 'zoom-label' }, '100%');
     this.playBtn = h('button', { class: 'ib', title: 'Loop all visible videos (P with nothing selected)', onclick: () => this.togglePlayAll() }, icon('play', 15));
     const toolbar = h('div', { class: 'cv-toolbar cv-ui' },
-      h('button', { class: 'btn pri sm', onclick: () => this.addVideosDialog() }, icon('plus', 14, 1.8), 'Add videos'),
+      h('button', { class: 'btn pri sm', onclick: () => this.addVideosDialog() }, icon('plus', 14, 1.8), 'Add media'),
       h('button', { class: 'btn ghost sm', onclick: () => this.scanFolderDialog() }, icon('folder', 15), 'Scan folder'),
       h('span', { class: 'sep' }),
+      (this.readerBtn = h('button', { class: 'btn ghost sm reader-btn', title: 'PDF / EPUB / CBZ reader with screenshot tool (R)', onclick: () => this.onToggleReader() }, icon('book', 15), 'Reader')),
       h('button', { class: 'ib', title: 'Text note (T · or double-click the canvas)', onclick: () => this.addText() }, icon('text', 15)),
       h('button', { class: 'ib', title: 'Frame selection (F)', onclick: () => this.frameSelection() }, icon('frame', 15)),
       h('span', { class: 'sep' }),
@@ -127,6 +138,13 @@ export class CanvasView {
     this.mini.addEventListener('pointerdown', this.onMini);
     new ResizeObserver(() => this.applyView()).observe(this.el);
 
+    onProxyProgress((path, audio, pct) => {
+      if (audio) return;
+      for (const nv of this.nvs.values()) {
+        const s = store.source(nv.n.sourceId);
+        if (s?.path === path && nv.n.kind === 'source') this.setConv(nv, `Making playable copy… ${Math.round(pct)}%`);
+      }
+    });
     subtitles.onChange((on) => { if (!on) for (const nv of this.nvs.values()) if (nv.sub) nv.sub.textContent = ''; });
 
     store.on((r) => {
@@ -137,7 +155,19 @@ export class CanvasView {
         this.syncClips();
         this.rebuild(false);
       } else if (r === 'strips') this.onStripsChanged();
-      else if (r === 'clip') for (const nv of this.nvs.values()) if (nv.n.kind === 'clip') this.setSource(nv);
+      else if (r === 'clip') {
+        for (const nv of this.nvs.values()) if (nv.n.kind === 'clip') this.setSource(nv);
+      } else if (r === 'docs') {
+        for (const nv of this.nvs.values()) if (nv.n.kind === 'doc') this.renderNode(nv);
+      } else if (r === 'proxy') {
+        // only nodes whose playable path actually changed get refreshed
+        for (const nv of this.nvs.values()) {
+          if (!nv.video) continue;
+          const before = nv.wantUrl;
+          this.setSource(nv);
+          if (nv.wantUrl !== before) this.setConv(nv, null);
+        }
+      }
     });
   }
 
@@ -273,7 +303,7 @@ export class CanvasView {
   }
 
   private onStripsChanged = rafThrottle(() => {
-    if (!this.active) return;
+    if (!this.active || !store.p) return;
     const structural = this.syncClips();
     const present = new Set(this.p.graph.nodes.filter(this.inScope).map((n) => n.id));
     if (structural || present.size !== this.nvs.size || [...present].some((id) => !this.nvs.has(id))) {
@@ -294,6 +324,7 @@ export class CanvasView {
       v.muted = true;
       v.addEventListener('timeupdate', () => this.onTime(nv));
       v.addEventListener('loadedmetadata', () => this.onMeta(nv));
+      v.addEventListener('error', () => this.onVideoError(nv));
       nv.video = v;
       el.addEventListener('pointerenter', () => { nv.hover = true; this.updatePlay(nv); });
       el.addEventListener('pointerleave', () => { nv.hover = false; this.updatePlay(nv); });
@@ -331,6 +362,7 @@ export class CanvasView {
       const foot = h('div', { class: 'foot' },
         h('div', { class: 'foot-row' },
           h('span', { class: 'nm' + (strips.length ? '' : ' dim') }, src?.name ?? 'Missing video'),
+          src?.proxyKind === 'preview' ? h('span', { class: 'chip', title: 'This file\'s video stream is damaged, so the canvas plays a short preview of the start. Clips and the editor use the full video.' }, 'preview') : null,
           h('span', { class: 'chip' }, strips.length + stills ? [strips.length && `${strips.length} clip${strips.length > 1 ? 's' : ''}`, stills && `${stills} still${stills > 1 ? 's' : ''}`].filter(Boolean).join(' · ') : 'no markers'),
         ),
         bar,
@@ -361,8 +393,26 @@ export class CanvasView {
         if (!n.aspect && img.naturalWidth) { n.aspect = img.naturalWidth / img.naturalHeight; n.h = n.w / n.aspect; media.style.height = n.h + 'px'; store.touch(); }
       });
       const media = h('div', { class: 'media img', style: { height: n.h + 'px' } }, img,
-        h('span', { class: 'chip img-name' }, n.sourceId && n.time !== undefined ? `${store.source(n.sourceId)?.name ?? ''} · ${dur(n.time)}` : n.name ?? ''));
-      kids.push(h('div', { class: 'card imgcard' }, media));
+        n.docRef ? null : h('span', { class: 'chip img-name' }, n.sourceId && n.time !== undefined ? `${store.source(n.sourceId)?.name ?? ''} · ${dur(n.time)}` : n.name ?? ''));
+      const ref = n.docRef;
+      kids.push(h('div', { class: 'card imgcard' }, media,
+        ref ? h('div', { class: 'doc-ref', title: 'Double-click to open the source in the reader' },
+          h('span', { class: `badge ${ref.format}` }, ref.format.toUpperCase()),
+          h('span', { class: 'nm' }, ref.name),
+          ref.page ? h('span', { class: 'chip' }, `p. ${ref.page}`) : null) : null));
+    } else if (n.kind === 'doc') {
+      const d = this.p.docs?.[n.docId!];
+      if (d && !d.cover && !d.coverFailed) ensureCover(d);
+      if (d?.aspect && Math.abs((n.aspect ?? 0) - d.aspect) > 0.01) { n.aspect = d.aspect; n.h = n.w / d.aspect; }
+      const pct = d?.progress?.pct ?? (d?.progress?.page && d.pages ? d.progress.page / d.pages : 0);
+      const where = d?.progress?.page ? `p. ${d.progress.page}${d.pages ? ' / ' + d.pages : ''}` : d?.progress?.pct ? `${Math.round(d.progress.pct * 100)}%` : d?.pages ? `${d.pages} pages` : 'unread';
+      kids.push(h('div', { class: 'card doccard' },
+        h('div', { class: 'media cover', style: { height: n.h + 'px' } },
+          d?.cover ? h('img', { src: fileUrl(d.cover), draggable: false, alt: '' }) : h('div', { class: 'cover-ph' }, d?.name ?? 'Document'),
+          h('div', { class: 'ov' }, h('button', { class: 'pb', onclick: () => d && this.onOpenDoc(this.refFor(d)) }, icon('book', 13, 1.7), 'Read'))),
+        h('div', { class: 'foot' },
+          h('div', { class: 'foot-row' }, h('span', { class: `badge ${d?.format ?? 'pdf'}` }, (d?.format ?? '?').toUpperCase()), h('span', { class: 'nm' }, d?.name ?? 'Missing'), h('span', { class: 'chip' }, where)),
+          h('div', { class: 'bar' }, h('div', { class: 'seg', style: { left: '0', width: Math.round(pct * 100) + '%', background: '#ececef' } })))));
     } else {
       const body = h('div', { class: 'tbody', html: n.html || '' });
       nv.body = body;
@@ -390,15 +440,18 @@ export class CanvasView {
     let crop = null;
     if (n.kind === 'source') {
       const src = store.source(n.sourceId);
-      if (src) url = fileUrl(src.path);
+      if (src) url = fileUrl(playPath(src, false));
     } else {
       const s = store.strip(n.stripId);
       const src = store.source(n.sourceId);
       if (s && src) {
         const c = this.p.clips[s.id];
-        if (c && c.key === clipKey(s, src)) url = fileUrl(c.path);
-        else {
-          url = fileUrl(src.path) + `#t=${s.start.toFixed(2)}`;
+        if (c && c.key === clipKey(s, src)) { url = fileUrl(c.path); this.setConv(nv, null); }
+        else if (src.proxyKind === 'preview') {
+          // damaged source: only a short preview is playable; wait for ffmpeg to render the clip
+          this.setConv(nv, 'Rendering clip…');
+        } else {
+          url = fileUrl(playPath(src, false)) + `#t=${s.start.toFixed(2)}`;
           range = [s.start, s.end];
           crop = s.crop;
         }
@@ -422,6 +475,26 @@ export class CanvasView {
     const v = nv.video;
     if (!v || !nv.wantUrl || v.getAttribute('src') === nv.wantUrl) return;
     v.src = nv.wantUrl;
+  }
+
+  /** The browser couldn't play this file: make a playable copy and switch to it. */
+  private onVideoError(nv: NV) {
+    const v = nv.video;
+    const src = store.source(nv.n.sourceId);
+    if (!v || !src || !v.getAttribute('src')) return;
+    const copied = !!(src.proxyAv || src.proxy);
+    if (copied && !canEscalate(src, false)) { this.setConv(nv, "Can't play this file"); return; }
+    this.setConv(nv, copied ? 'Re-encoding for playback…' : 'Making playable copy…');
+    ensureProxy(src, false, copied).then((p) => { if (!p) this.setConv(nv, "Can't play this file"); });
+  }
+
+  private setConv(nv: NV, text: string | null) {
+    const media = nv.el.querySelector<HTMLElement>('.media');
+    if (!media) return;
+    let el = media.querySelector<HTMLElement>('.conv');
+    if (!text) { el?.remove(); return; }
+    if (!el) { el = h('div', { class: 'conv' }); media.append(el); }
+    el.textContent = text;
   }
 
   private onMeta(nv: NV) {
@@ -549,6 +622,7 @@ export class CanvasView {
   // ───────────────────────── links ─────────────────────────
 
   private drawLinks = rafThrottle(() => {
+    if (!store.p) return;
     const colors = new Set<string>(['#8a8a93', '#4d9fff']);
     const parts: string[] = [];
     for (const l of this.p.graph.links) {
@@ -612,6 +686,7 @@ export class CanvasView {
   };
 
   private cull = rafThrottle(() => {
+    if (!store.p) return;
     const W = this.el.clientWidth;
     const H = this.el.clientHeight;
     const { x, y, z } = this.view;
@@ -680,6 +755,7 @@ export class CanvasView {
   }
 
   private drawMini = rafThrottle(() => {
+    if (!store.p) return;
     const c = this.mini;
     const ctx = c.getContext('2d')!;
     ctx.clearRect(0, 0, c.width, c.height);
@@ -986,7 +1062,8 @@ export class CanvasView {
       if (!n) return;
       if (n.kind === 'text') this.startEditing(n.id);
       else if (n.kind === 'clip') this.onEditMarkers(n.sourceId!, n.stripId);
-      else if (n.kind === 'image') { if (n.sourceId) this.onEditMarkers(n.sourceId); }
+      else if (n.kind === 'image') { if (n.docRef) this.onOpenDoc(n.docRef); else if (n.sourceId) this.onEditMarkers(n.sourceId); }
+      else if (n.kind === 'doc') { const d = this.p.docs?.[n.docId!]; if (d) this.onOpenDoc(this.refFor(d)); }
       else if (n.sourceId && this.hasGroup(n.sourceId)) this.enter(n.id);
       else if (n.sourceId) this.onEditMarkers(n.sourceId);
       return;
@@ -1208,6 +1285,47 @@ export class CanvasView {
   }
 
   /** Add a captured still next to its source's clips (inside the group, or beside them when exploded). */
+  /** Reference used to open a document from this shelf in the reader. */
+  refFor(d: Doc): DocRef {
+    const p = this.p;
+    return { path: d.path, name: d.name, format: d.format, docId: d.id, shelfId: p.id, shelfName: p.name, page: d.progress?.page, cfi: d.progress?.cfi };
+  }
+
+  /** Reflect the reader's open/closed state on the toolbar button. */
+  setReaderOpen(on: boolean) { this.readerBtn.classList.toggle('on', on); }
+
+  /** A reader screenshot: drop it on the visible canvas, beside the reader window. */
+  addSnippet(path: string, w: number, hgt: number, ref: DocRef) {
+    const p = this.p;
+    const aspect = w && hgt ? w / hgt : 1.4;
+    const nw = 300;
+    const cr = this.el.getBoundingClientRect();
+    const rr = this.readerRect();
+    const k = this.snipCount++ % 6;
+    // left of the reader when there's room, otherwise near the top-left of the view
+    let sx = rr && rr.left - cr.left > nw * this.view.z + 60 ? rr.left - nw * this.view.z - 40 : cr.left + 60;
+    let sy = Math.max(cr.top + 76, (rr ? rr.top : cr.top + 80) + 20); // stay below the toolbar
+    sx -= k * 14;
+    sy += k * 26;
+    const at = this.toWorld(sx, sy);
+    // slide down past anything already there
+    const nh = nw / aspect + 34;
+    for (let i = 0; i < 40; i++) {
+      const hit = [...this.nvs.values()].some((v) => at.x < v.n.x + v.bw && at.x + nw > v.n.x && at.y < v.n.y + v.bh && at.y + nh > v.n.y);
+      if (!hit) break;
+      at.y += 40;
+    }
+    store.checkpoint();
+    const n: GNode = { id: uid(), kind: 'image', parent: this.scope, path, name: ref.name, x: at.x, y: at.y, w: nw, h: nw / aspect, aspect, docRef: ref };
+    n.frameId = this.frameAt(at.x + nw / 2, at.y + 20)?.id ?? null;
+    p.graph.nodes.push(n);
+    const nv = this.addNV(n);
+    nv.el.classList.add('fresh');
+    setTimeout(() => nv.el.classList.remove('fresh'), 1600);
+    this.updateChrome();
+    store.commit('graph');
+  }
+
   addStill(sourceId: string, path: string, time: number, w: number, hgt: number) {
     const g = store.sourceNode(sourceId);
     if (!g) return;
@@ -1354,7 +1472,11 @@ export class CanvasView {
         const g = store.sourceNode(n.sourceId!);
         if (g?.exploded) items.push({ label: 'Regroup into source', icon: 'regroup', act: () => this.regroup(n.sourceId!) });
       } else if (n.kind === 'image') {
+        if (n.docRef) items.push({ label: `Open in reader${n.docRef.page ? ' (p. ' + n.docRef.page + ')' : ''}`, icon: 'book', act: () => this.onOpenDoc(n.docRef!) });
         if (n.sourceId) items.push({ label: 'Open source video', icon: 'markers', act: () => this.onEditMarkers(n.sourceId!) });
+      } else if (n.kind === 'doc') {
+        const d = this.p.docs?.[n.docId!];
+        if (d) items.push({ label: 'Read', icon: 'book', act: () => this.onOpenDoc(this.refFor(d)) });
       } else {
         items.push({ label: 'Edit text', icon: 'edit', act: () => this.startEditing(n.id) });
         items.push({ swatches: true, current: n.color, pick: (c) => { store.checkpoint(); n.color = c; this.renderNode(this.nvs.get(n.id)!); store.commit('graph'); } });
@@ -1410,7 +1532,7 @@ export class CanvasView {
   }
 
   async addVideosDialog(at?: { x: number; y: number }) {
-    const r = await openDialog({ multiple: true, filters: [{ name: 'Videos & images', extensions: [...VIDEO_EXT, ...IMAGE_EXT] }] });
+    const r = await openDialog({ multiple: true, filters: [{ name: 'Videos, images & documents', extensions: [...VIDEO_EXT, ...IMAGE_EXT, 'pdf', 'epub', 'cbz'] }] });
     if (!r) return;
     this.importAt(Array.isArray(r) ? r : [r], at ?? this.viewCenter());
   }
@@ -1459,6 +1581,7 @@ export class CanvasView {
     switch (k.toLowerCase()) {
       case 'f': this.frameSelection(); return true;
       case 't': this.addText(); return true;
+      case 'r': this.onToggleReader(); return true;
       case 'p': this.toggleLoop([...this.sel]); return true;
       case 'e':
         if (one?.sourceId) this.onEditMarkers(one.sourceId, one.stripId);

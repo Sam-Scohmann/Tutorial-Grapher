@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod library;
 mod media;
 mod store;
 
@@ -20,7 +21,23 @@ fn main() {
             media::extract_still,
             media::find_subtitles,
             media::read_subtitle,
+            media::make_proxy,
+            media::proxies_info,
+            media::clear_proxies,
+            media::capture_region,
+            library::get_layout,
+            library::set_layout,
+            library::set_library_dir,
+            library::export_shelf,
+            library::import_shelf,
+            library::list_all_docs,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tutorial Grapher");
+        .build(tauri::generate_context!())
+        .expect("error while building Tutorial Grapher")
+        .run(|_, event| {
+            // don't leave ffmpeg jobs running after the window closes
+            if let tauri::RunEvent::Exit = event {
+                media::kill_children();
+            }
+        });
 }

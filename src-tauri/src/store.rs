@@ -12,16 +12,27 @@ pub fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Root of the user's library (shelves, layout, proxies). Defaults to the app-data folder;
+/// can be moved via Settings so it survives reinstalls or lives on a synced drive.
+pub fn library_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = match load_settings(app).library_dir {
+        Some(d) if !d.trim().is_empty() => PathBuf::from(d),
+        _ => data_dir(app)?,
+    };
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
 pub fn project_dir(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(format!("invalid project id: {id}"));
     }
-    Ok(data_dir(app)?.join("projects").join(id))
+    Ok(library_dir(app)?.join("projects").join(id))
 }
 
 #[tauri::command]
 pub fn list_projects(app: AppHandle) -> Result<Vec<Value>, String> {
-    let dir = data_dir(&app)?.join("projects");
+    let dir = library_dir(&app)?.join("projects");
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(&dir) else { return Ok(out) };
     for entry in entries.flatten() {
@@ -39,15 +50,19 @@ pub fn list_projects(app: AppHandle) -> Result<Vec<Value>, String> {
             Value::Object(o) => o.len(),
             _ => 0,
         };
-        let previews: Vec<Value> = p["sources"]
-            .as_object()
-            .map(|o| o.values().take(4).map(|s| s["path"].clone()).collect())
-            .unwrap_or_default();
+        let docs_kind = p["kind"].as_str() == Some("docs");
+        let previews: Vec<Value> = if docs_kind {
+            p["docs"].as_object().map(|o| o.values().filter(|d| d["cover"].is_string()).take(3).map(|d| d["cover"].clone()).collect()).unwrap_or_default()
+        } else {
+            p["sources"].as_object().map(|o| o.values().take(4).map(|s| s["proxy"].as_str().map(Value::from).unwrap_or_else(|| s["path"].clone())).collect()).unwrap_or_default()
+        };
         out.push(json!({
             "id": p["id"], "name": p["name"], "created": p["created"], "modified": modified,
             "sources": count("sources"), "strips": count("strips"),
             "nodes": p["graph"]["nodes"].as_array().map(|a| a.len()).unwrap_or(0),
             "previews": previews,
+            "kind": if docs_kind { "docs" } else { "video" },
+            "docs": count("docs"),
         }));
     }
     out.sort_by(|a, b| b["modified"].as_u64().cmp(&a["modified"].as_u64()));
@@ -120,6 +135,13 @@ pub struct Settings {
     /// Folder for rendered clips and stills; None = inside each shelf's app-data folder.
     #[serde(default)]
     pub render_dir: Option<String>,
+    /// Folder holding the whole library; None = app-data folder.
+    #[serde(default)]
+    pub library_dir: Option<String>,
+}
+
+pub fn save_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
+    fs::write(settings_file(app)?, serde_json::to_string_pretty(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
 fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
@@ -146,8 +168,11 @@ pub fn render_root(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
 #[tauri::command]
 pub fn get_settings(app: AppHandle) -> Result<Value, String> {
     let s = load_settings(&app);
-    let default_dir = data_dir(&app)?.join("projects");
-    Ok(json!({ "renderDir": s.render_dir, "defaultRenderDir": default_dir.to_string_lossy() }))
+    let default_dir = library_dir(&app)?.join("projects");
+    Ok(json!({
+        "renderDir": s.render_dir, "defaultRenderDir": default_dir.to_string_lossy(),
+        "libraryDir": s.library_dir, "defaultLibraryDir": data_dir(&app)?.to_string_lossy(),
+    }))
 }
 
 #[tauri::command]
@@ -160,6 +185,7 @@ pub fn set_settings(app: AppHandle, render_dir: Option<String>) -> Result<(), St
         fs::write(&probe, b"ok").map_err(|e| format!("folder is not writable: {e}"))?;
         let _ = fs::remove_file(probe);
     }
-    let s = Settings { render_dir };
-    fs::write(settings_file(&app)?, serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let mut s = load_settings(&app);
+    s.render_dir = render_dir;
+    save_settings(&app, &s)
 }

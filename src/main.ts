@@ -7,6 +7,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api } from './api';
 import { CanvasView } from './canvas';
+import { Reader } from './reader/reader';
 import { MarkerEditor } from './editor';
 import { LibraryView } from './library';
 import { onRenderState, renderState, queueRenders } from './render';
@@ -42,10 +43,27 @@ const library = new LibraryView();
 const canvas = new CanvasView();
 const editor = new MarkerEditor();
 const work = h('div', { class: 'work' }, canvas.el, editor.el);
+const reader = new Reader(work);
+
+// reader ⇄ canvas
+canvas.onOpenDoc = (ref) => reader.open(ref, ref.page || ref.cfi ? { page: ref.page, cfi: ref.cfi } : undefined);
+canvas.onToggleReader = () => reader.toggle();
+canvas.readerRect = () => (reader.isOpen ? reader.el.getBoundingClientRect() : null);
+reader.onSnip = (s) => canvas.addSnippet(s.path, s.width, s.height, s.ref);
+reader.onProgress = (ref, loc) => {
+  const doc = Object.values(store.p?.docs ?? {}).find((d) => d.path.toLowerCase() === ref.path.toLowerCase());
+  if (!doc) return;
+  doc.progress = { page: loc.page, cfi: loc.cfi, pct: loc.pct };
+  store.touch();
+  store.emit('docs');
+};
+new MutationObserver(() => canvas.setReaderOpen(reader.isOpen)).observe(reader.el, { attributes: true, attributeFilter: ['class'] });
 
 /** Keys go to whichever surface was clicked last: the canvas or the editor drawer. */
-let surface: 'canvas' | 'editor' = 'canvas';
-window.addEventListener('pointerdown', (e) => { surface = editor.el.contains(e.target as Node) ? 'editor' : 'canvas'; }, true);
+let surface: 'canvas' | 'editor' | 'reader' = 'canvas';
+window.addEventListener('pointerdown', (e) => {
+  surface = reader.contains(e.target) ? 'reader' : editor.el.contains(e.target as Node) ? 'editor' : 'canvas';
+}, true);
 
 canvas.onEditMarkers = (sourceId, stripId) => {
   surface = 'editor';
@@ -116,7 +134,7 @@ async function openProject(id: string, importPaths?: string[]) {
 
 library.onOpen = (id, paths) => openProject(id, paths);
 
-const showSettings = () => openSettings();
+const showSettings = () => openSettings(() => { if (mode === 'library') library.refresh(); });
 
 // ── render + save status ──
 onRenderState(() => {
@@ -145,7 +163,9 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.ctrlKey && k === 's') { e.preventDefault(); store.flush(); toast('Saved', 'ok', 1200); return; }
   if (isTyping(e)) return;
-  const handled = editor.isOpen && surface === 'editor' ? editor.onKey(e) : canvas.onKey(e);
+  const handled = reader.isOpen && surface === 'reader' ? reader.onKey(e)
+    : editor.isOpen && surface === 'editor' ? editor.onKey(e)
+    : canvas.onKey(e);
   if (handled) e.preventDefault();
 });
 window.addEventListener('keyup', (e) => canvas.onKeyUp(e));
@@ -171,14 +191,29 @@ getCurrentWebview().onDragDropEvent((ev) => {
     const dpr = devicePixelRatio || 1;
     const x = ev.payload.position.x / dpr;
     const y = ev.payload.position.y / dpr;
-    if (mode === 'canvas') canvas.dropPaths(paths, x, y);
-    else library.fromFolder(paths[0]).then(() => { if (paths.length > 1) toast('Created a shelf from the first item; drop the rest onto its canvas'); });
+    const shelves = paths.filter((p) => p.toLowerCase().endsWith('.tgshelf'));
+    const rest = paths.filter((p) => !p.toLowerCase().endsWith('.tgshelf'));
+    if (shelves.length) {
+      (async () => {
+        if (mode === 'canvas') await goLibrary();
+        for (const f of shelves) await library.importFile(f);
+      })();
+      return;
+    }
+    // a lone document opens in the reader; anything else lands on the canvas
+    if (mode === 'canvas' && rest.length === 1 && /\.(pdf|epub|cbz)$/i.test(rest[0]) && reader.contains(document.elementFromPoint(x, y))) {
+      const f = rest[0];
+      reader.open({ path: f, name: f.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, ''), format: f.split('.').pop()!.toLowerCase() as 'pdf' });
+      return;
+    }
+    if (mode === 'canvas') canvas.dropPaths(rest, x, y);
+    else library.fromFolder(rest[0]).then(() => { if (rest.length > 1) toast('Created a shelf from the first item; drop the rest onto its canvas'); });
   }
 });
 
 win.onCloseRequested(async () => { await store.flush(); });
 window.addEventListener('contextmenu', (e) => { if (!isTyping(e)) e.preventDefault(); });
 
-if (import.meta.env.DEV) (window as any).__tg = { store, library, canvas, editor, openProject, goLibrary };
+if (import.meta.env.DEV) (window as any).__tg = { store, library, canvas, editor, reader, openProject, goLibrary };
 
 goLibrary();

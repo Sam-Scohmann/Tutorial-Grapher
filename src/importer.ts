@@ -1,7 +1,8 @@
 import { listen } from '@tauri-apps/api/event';
 import { api, type Probe } from './api';
 import { store } from './store';
-import type { GFrame, GNode, Source } from './types';
+import type { Doc, GFrame, GNode, Source } from './types';
+import { docFormat } from './reader/view';
 import { PALETTE, h, hash, uid } from './util';
 import { toast } from './ui';
 
@@ -48,13 +49,21 @@ export async function importPaths(paths: string[], at: { x: number; y: number },
   let changed = false;
 
   for (const ch of chapters) {
-    type Item = { src?: Source; img?: Probe; aspect: number; foot: number };
+    type Item = { src?: Source; img?: Probe; doc?: Doc; aspect: number; foot: number };
     const fresh: Item[] = [];
     for (const v of ch.videos) {
       const id = hash(v.path.toLowerCase());
       if (store.sourceNode(id)) { skipped++; continue; }
       const src: Source = { id, path: v.path, name: v.name, duration: v.duration, width: v.width, height: v.height, chapter: ch.name, subs: v.subs ?? [] };
       fresh.push({ src, aspect: aspectOf(v), foot: FOOT });
+    }
+    for (const d of ch.docs ?? []) {
+      const format = docFormat(d.path);
+      if (!format) continue;
+      const id = hash(d.path.toLowerCase());
+      if (p.graph.nodes.some((n) => n.kind === 'doc' && n.docId === id && n.parent === scope)) { skipped++; continue; }
+      const doc: Doc = p.docs?.[id] ?? { id, path: d.path, name: d.name, format, chapter: ch.name };
+      fresh.push({ doc, aspect: doc.aspect ?? 0.72, foot: FOOT });
     }
     for (const im of ch.images ?? []) {
       if (p.graph.nodes.some((n) => n.kind === 'image' && n.parent === scope && n.path === im.path)) { skipped++; continue; }
@@ -97,7 +106,11 @@ export async function importPaths(paths: string[], at: { x: number; y: number },
         if (!it) continue;
         const base = { id: uid(), parent: scope, x: cx + pad + c * (NODE_W + GAP), y, w: NODE_W, h: NODE_W / it.aspect, aspect: it.aspect, frameId: frame?.id ?? null };
         let node: GNode;
-        if (it.src) {
+        if (it.doc) {
+          p.docs ??= {};
+          p.docs[it.doc.id] = it.doc;
+          node = { ...base, kind: 'doc', docId: it.doc.id, w: NODE_W * 0.7, h: (NODE_W * 0.7) / it.aspect };
+        } else if (it.src) {
           p.sources[it.src.id] = it.src;
           node = { ...base, kind: 'source', sourceId: it.src.id };
         } else {
@@ -112,6 +125,8 @@ export async function importPaths(paths: string[], at: { x: number; y: number },
     rowH = Math.max(rowH, fh);
   }
 
+  // a shelf that only ever received documents is a document shelf
+  if (changed && !p.kind) p.kind = Object.keys(p.sources).length ? 'video' : p.docs && Object.keys(p.docs).length ? 'docs' : undefined;
   if (changed) store.commit('import');
   if (created.length) toast(`Added ${created.length} item${created.length > 1 ? 's' : ''}${skipped ? ` · ${skipped} already on canvas` : ''}`, 'ok');
   else if (skipped) toast(`${skipped} item${skipped > 1 ? 's are' : ' is'} already on the canvas`);

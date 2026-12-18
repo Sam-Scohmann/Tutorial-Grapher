@@ -6,6 +6,7 @@ import type { Crop, InfoStrip, Source, Strip } from './types';
 import { PALETTE, clamp, fmt, h, icon, textOf, uid } from './util';
 import { toast } from './ui';
 import { cueAt, cuesNow, subtitles } from './subs';
+import { canEscalate, ensureProxy, eta, onProxyProgress, playPath } from './playback';
 
 const LABEL_W = 70;
 const SNAP_PX = 8;
@@ -149,6 +150,7 @@ export class MarkerEditor {
     grip.addEventListener('pointerdown', (e) => this.resizeDrawer(e));
 
     this.video.addEventListener('loadedmetadata', () => this.onMeta());
+    this.video.addEventListener('error', () => this.onVideoError());
     this.video.addEventListener('play', () => this.syncPlay());
     this.video.addEventListener('pause', () => this.syncPlay());
     this.video.addEventListener('click', () => { if (!this.panned) this.togglePlay(); this.panned = false; });
@@ -166,6 +168,12 @@ export class MarkerEditor {
     this.stillEl.addEventListener('pointerdown', (e) => this.onCropDown(e, true));
 
     subtitles.onChange(() => { if (this.isOpen) this.syncCC(); });
+    onProxyProgress((path, audio, pct) => {
+      if (audio && this.isOpen && this.src?.path === path) {
+        const left = eta(path, true, pct);
+        this.setConv(`Preparing this video for playback… ${Math.round(pct)}%${left ? ' · ' + left : ''}`);
+      }
+    });
 
     store.on((r) => {
       if (!this.isOpen) return;
@@ -193,7 +201,8 @@ export class MarkerEditor {
     if (!same) {
       this.setVideoZoom(1);
       this.fitted = false;
-      this.video.src = fileUrl(src.path);
+      this.video.src = fileUrl(playPath(src, true));
+      this.setConv(null);
       cuesNow(src);
     }
     this.head.replaceChildren(
@@ -266,6 +275,30 @@ export class MarkerEditor {
     this.emitTimer = 0;
     store.commit('strips');
     this.updateRenderBtn();
+  }
+
+  /** Unplayable file: convert it (with audio) and resume where we were. */
+  private onVideoError() {
+    const src = this.src;
+    if (!src || !this.video.getAttribute('src')) return;
+    if (src.proxyAv && !canEscalate(src, true)) { this.setConv("This file can't be played, even after conversion"); return; }
+    const again = !!src.proxyAv;
+    const t = this.video.currentTime;
+    this.setConv(again ? 'Re-encoding for playback…' : 'Preparing this video for playback…');
+    ensureProxy(src, true, again).then((p) => {
+      if (this.src?.id !== src.id || !this.isOpen) return; // moved on to another video
+      if (!p) { this.setConv("This file can't be played"); return; }
+      this.setConv(null);
+      this.video.src = fileUrl(p);
+      this.video.addEventListener('loadedmetadata', () => { this.video.currentTime = t; }, { once: true });
+    });
+  }
+
+  private setConv(text: string | null) {
+    let el = this.stage.querySelector<HTMLElement>('.conv');
+    if (!text) { el?.remove(); return; }
+    if (!el) { el = h('div', { class: 'conv big' }); this.stage.append(el); }
+    el.textContent = text;
   }
 
   private onMeta() {
