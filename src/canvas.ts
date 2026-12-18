@@ -1,0 +1,1493 @@
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { api, fileUrl } from './api';
+import { importPaths } from './importer';
+import { makeEditable, richToolbar } from './richtext';
+import { clipKey, store, stripAspect } from './store';
+import type { GFrame, GNode, Project, View } from './types';
+import { confirmBox, contextMenu, closeMenu, promptBox, toast, type MenuItem } from './ui';
+import { PALETTE, clamp, dur, h, icon, rafThrottle, uid } from './util';
+
+const VIDEO_EXT = ['mp4', 'm4v', 'mkv', 'webm', 'mov', 'avi', 'wmv', 'flv', 'ts', 'mts', 'm2ts', 'mpg', 'mpeg', '3gp', 'ogv'];
+const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg'];
+const CLIP_W = 300;
+const GRID = 24;
+
+interface NV {
+  n: GNode;
+  el: HTMLElement;
+  video?: HTMLVideoElement;
+  notes?: HTMLElement;
+  body?: HTMLElement;
+  bw: number;
+  bh: number;
+  visible: boolean;
+  hover: boolean;
+  wantUrl: string;
+  range: [number, number] | null;
+}
+
+interface Editing { id: string; cleanup: () => void; bar: HTMLElement; cp: boolean }
+
+export class CanvasView {
+  el: HTMLElement;
+  /** Set by the app: open the marker editor for a source (optionally focusing a strip). */
+  onEditMarkers: (sourceId: string, stripId?: string) => void = () => {};
+
+  private world: HTMLElement;
+  private svg: SVGSVGElement;
+  private framesL: HTMLElement;
+  private nodesL: HTMLElement;
+  private marquee: HTMLElement;
+  private crumbs: HTMLElement;
+  private groupBar: HTMLElement;
+  private zoomLabel: HTMLElement;
+  private playBtn: HTMLElement;
+  private mini: HTMLCanvasElement;
+  private empty: HTMLElement;
+
+  scope: string | null = null;
+  view: View = { x: 0, y: 0, z: 1 };
+  private sel = new Set<string>();
+  private selLink: string | null = null;
+  private nvs = new Map<string, NV>();
+  private fvs = new Map<string, HTMLElement>();
+  private playAll = false;
+  private active = false;
+  private editing: Editing | null = null;
+  private spaceDown = false;
+  private settle = 0;
+  private ro: ResizeObserver;
+  private tempLink: SVGPathElement | null = null;
+
+  constructor() {
+    this.world = h('div', { class: 'world' });
+    this.svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    this.svg.classList.add('links');
+    this.framesL = h('div', { class: 'frames' });
+    this.nodesL = h('div', { class: 'nodes' });
+    this.world.append(this.framesL, this.svg, this.nodesL);
+    this.marquee = h('div', { class: 'marquee' });
+
+    this.zoomLabel = h('span', { class: 'zoom-label' }, '100%');
+    this.playBtn = h('button', { class: 'ib', title: 'Loop all visible videos (P with nothing selected)', onclick: () => this.togglePlayAll() }, icon('play', 15));
+    const toolbar = h('div', { class: 'cv-toolbar cv-ui' },
+      h('button', { class: 'btn pri sm', onclick: () => this.addVideosDialog() }, icon('plus', 14, 1.8), 'Add videos'),
+      h('button', { class: 'btn ghost sm', onclick: () => this.scanFolderDialog() }, icon('folder', 15), 'Scan folder'),
+      h('span', { class: 'sep' }),
+      h('button', { class: 'ib', title: 'Text note (T · or double-click the canvas)', onclick: () => this.addText() }, icon('text', 15)),
+      h('button', { class: 'ib', title: 'Frame selection (F)', onclick: () => this.frameSelection() }, icon('frame', 15)),
+      h('span', { class: 'sep' }),
+      this.playBtn,
+      h('button', { class: 'ib', title: 'Fit all (Home)', onclick: () => this.fit(true) }, icon('fit', 15)),
+      h('span', { class: 'sep' }),
+      this.zoomLabel,
+    );
+    this.crumbs = h('div', { class: 'crumbs cv-ui' });
+    this.groupBar = h('div', { class: 'group-bar cv-ui' });
+    this.mini = h('canvas', { class: 'minimap cv-ui', width: 380, height: 232 });
+    const hint = h('div', { class: 'cv-hint' },
+      h('span', null, 'Drop videos or a tutorial folder anywhere'),
+      h('span', null, 'Double-click · text note'),
+      h('span', null, 'Space-drag · pan'),
+      h('span', null, 'F · frame selection'),
+    );
+    this.empty = h('div', { class: 'cv-empty' },
+      h('div', { class: 'cv-empty-title' }, 'Drop a tutorial folder here'),
+      h('div', { class: 'cv-empty-sub' }, 'Subfolders become chapter frames, videos become nodes.'),
+      h('div', { class: 'cv-empty-actions cv-ui' },
+        h('button', { class: 'btn pri', onclick: () => this.scanFolderDialog() }, icon('folder', 15), 'Scan folder'),
+        h('button', { class: 'btn', onclick: () => this.addVideosDialog() }, icon('plus', 14, 1.8), 'Add videos'),
+      ),
+    );
+
+    this.el = h('div', { class: 'canvas', tabindex: -1 }, this.world, this.empty, this.marquee, toolbar, this.crumbs, this.groupBar, this.mini, hint);
+
+    this.ro = new ResizeObserver((entries) => {
+      let any = false;
+      for (const e of entries) {
+        const id = (e.target as HTMLElement).dataset.id;
+        const nv = id && this.nvs.get(id);
+        if (!nv) continue;
+        const el = e.target as HTMLElement;
+        if (nv.bw !== el.offsetWidth || nv.bh !== el.offsetHeight) {
+          nv.bw = el.offsetWidth;
+          nv.bh = el.offsetHeight;
+          any = true;
+        }
+      }
+      if (any) { this.drawLinks(); this.drawMini(); }
+    });
+
+    this.el.addEventListener('pointerdown', this.onDown);
+    this.el.addEventListener('dblclick', this.onDbl);
+    this.el.addEventListener('wheel', this.onWheel, { passive: false });
+    this.el.addEventListener('contextmenu', (e) => e.preventDefault());
+    this.mini.addEventListener('pointerdown', this.onMini);
+    new ResizeObserver(() => this.applyView()).observe(this.el);
+
+    store.on((r) => {
+      if (!this.active || !store.p) return;
+      if (r === 'reset' || r === 'open') {
+        this.stopEditing(false);
+        if (this.scope && !store.node(this.scope)) this.scope = null;
+        this.syncClips();
+        this.rebuild(false);
+      } else if (r === 'strips') this.onStripsChanged();
+      else if (r === 'clip') for (const nv of this.nvs.values()) if (nv.n.kind === 'clip') this.setSource(nv);
+    });
+  }
+
+  private get p(): Project { return store.p!; }
+  private get scopeKey() { return this.scope ?? 'root'; }
+
+  // ───────────────────────── lifecycle ─────────────────────────
+
+  show() {
+    this.active = true;
+    this.syncClips();
+    this.rebuild(false);
+    this.el.focus({ preventScroll: true });
+  }
+
+  hide() {
+    this.active = false;
+    this.stopEditing();
+    for (const nv of this.nvs.values()) nv.video?.pause();
+  }
+
+  /** Enter a node group (or the root with null). */
+  enter(scope: string | null) {
+    this.stopEditing();
+    this.p.graph.views[this.scopeKey] = { ...this.view };
+    this.scope = scope;
+    this.sel.clear();
+    this.selLink = null;
+    this.rebuild(false);
+    store.touch();
+  }
+
+  private inScope = (n: GNode) => n.parent === this.scope && !(n.kind === 'source' && n.exploded);
+
+  rebuild(keepView = true) {
+    for (const nv of this.nvs.values()) {
+      this.ro.unobserve(nv.el);
+      if (nv.video) { nv.video.pause(); nv.video.removeAttribute('src'); nv.video.load(); }
+    }
+    this.nvs.clear();
+    this.fvs.clear();
+    this.framesL.replaceChildren();
+    this.nodesL.replaceChildren();
+    for (const f of this.p.graph.frames) if (f.parent === this.scope) this.framesL.append(this.buildFrame(f));
+    for (const n of this.p.graph.nodes) if (this.inScope(n)) this.addNV(n);
+    for (const id of [...this.sel]) if (!this.nvs.has(id) && !this.fvs.has(id)) this.sel.delete(id);
+    if (!keepView) {
+      const v = this.p.graph.views[this.scopeKey];
+      if (v) this.view = { ...v };
+      else requestAnimationFrame(() => this.fit(false));
+    }
+    this.updateChrome();
+    this.applyView();
+    this.drawLinks();
+    this.refreshSel();
+  }
+
+  private updateChrome() {
+    const g = store.node(this.scope);
+    this.crumbs.replaceChildren();
+    this.groupBar.replaceChildren();
+    this.crumbs.style.display = g ? '' : 'none';
+    this.groupBar.style.display = g ? '' : 'none';
+    this.empty.style.display = this.nvs.size || this.fvs.size || g ? 'none' : '';
+    if (!g) return;
+    const trail: GNode[] = [];
+    for (let c: GNode | undefined = g; c; c = store.node(c.parent)) trail.unshift(c);
+    this.crumbs.append(
+      h('button', { class: 'crumb-back', onclick: () => this.enter(g.parent) }, icon('back', 13, 1.8), 'Esc'),
+      h('button', { class: 'crumb', onclick: () => this.enter(null) }, 'Canvas'),
+    );
+    for (const c of trail) {
+      const src = store.source(c.sourceId);
+      const frame = this.p.graph.frames.find((f) => f.id === c.frameId);
+      if (frame && c === trail[0]) this.crumbs.append(h('span', { class: 'crumb-sep' }, '›'), h('span', { class: 'crumb dim' }, frame.title));
+      this.crumbs.append(h('span', { class: 'crumb-sep' }, '›'), h('button', { class: 'crumb' + (c === g ? ' cur' : ''), onclick: () => this.enter(c.id) }, src?.name ?? 'Group'));
+    }
+    this.groupBar.append(
+      h('button', { class: 'btn', onclick: () => g.sourceId && this.onEditMarkers(g.sourceId) }, icon('markers', 14), 'Edit markers'),
+      h('button', { class: 'btn pri', onclick: () => this.explode(g.id) }, icon('explode', 14), 'Explode onto canvas'),
+    );
+  }
+
+  // ───────────────────────── clip node sync ─────────────────────────
+
+  /** Make sure every strip has a clip node (unless dismissed) and none dangle. */
+  syncClips(): boolean {
+    const p = this.p;
+    let changed = false;
+    const ids = new Set(p.strips.map((s) => s.id));
+    const before = p.graph.nodes.length;
+    p.graph.nodes = p.graph.nodes.filter((n) => n.kind !== 'clip' || ids.has(n.stripId!));
+    if (p.graph.nodes.length !== before) {
+      changed = true;
+      this.pruneLinks();
+    }
+    for (const s of p.strips) {
+      const src = store.source(s.sourceId);
+      if (!src) continue;
+      const aspect = stripAspect(s, src);
+      const existing = p.graph.nodes.find((n) => n.kind === 'clip' && n.stripId === s.id);
+      if (existing) {
+        if (Math.abs((existing.aspect ?? 0) - aspect) > 0.001) {
+          existing.aspect = aspect;
+          existing.h = existing.w / aspect;
+          changed = true;
+        }
+        continue;
+      }
+      if (p.graph.dismissed.includes(s.id)) continue;
+      const g = store.sourceNode(s.sourceId);
+      if (!g) continue;
+      const scope = g.exploded ? g.parent : g.id;
+      const sibs = p.graph.nodes.filter((n) => n.kind === 'clip' && n.parent === scope && n.sourceId === s.sourceId);
+      let x: number, y: number;
+      if (sibs.length) {
+        const bx = Math.min(...sibs.map((n) => n.x));
+        const by = Math.min(...sibs.map((n) => n.y));
+        x = bx + (sibs.length % 4) * (CLIP_W + 64);
+        y = by + Math.floor(sibs.length / 4) * (CLIP_W / (16 / 9) + 280);
+      } else if (scope === g.id) {
+        x = 0; y = 0;
+      } else {
+        x = g.x; y = g.y;
+      }
+      p.graph.nodes.push({
+        id: uid(), kind: 'clip', parent: scope, stripId: s.id, sourceId: s.sourceId,
+        x, y, w: CLIP_W, h: CLIP_W / aspect, aspect, frameId: g.exploded ? g.frameId ?? null : null,
+      });
+      changed = true;
+    }
+    return changed;
+  }
+
+  private onStripsChanged = rafThrottle(() => {
+    if (!this.active) return;
+    const structural = this.syncClips();
+    const present = new Set(this.p.graph.nodes.filter(this.inScope).map((n) => n.id));
+    if (structural || present.size !== this.nvs.size || [...present].some((id) => !this.nvs.has(id))) {
+      this.rebuild();
+      return;
+    }
+    for (const nv of this.nvs.values()) if (nv.n.kind !== 'text') this.renderNode(nv);
+    this.drawLinks();
+  });
+
+  // ───────────────────────── nodes ─────────────────────────
+
+  private addNV(n: GNode): NV {
+    const el = h('div', { class: `node ${n.kind}`, dataset: { id: n.id } });
+    const nv: NV = { n, el, bw: n.w, bh: n.h + 50, visible: false, hover: false, wantUrl: '', range: null };
+    if (n.kind === 'source' || n.kind === 'clip') {
+      const v = h('video', { muted: true, playsInline: true, preload: 'metadata', disablePictureInPicture: true });
+      v.muted = true;
+      v.addEventListener('timeupdate', () => this.onTime(nv));
+      v.addEventListener('loadedmetadata', () => this.onMeta(nv));
+      nv.video = v;
+      el.addEventListener('pointerenter', () => { nv.hover = true; this.updatePlay(nv); });
+      el.addEventListener('pointerleave', () => { nv.hover = false; this.updatePlay(nv); });
+    }
+    this.nvs.set(n.id, nv);
+    this.renderNode(nv);
+    this.place(nv);
+    this.nodesL.append(el);
+    this.ro.observe(el);
+    return nv;
+  }
+
+  /** (Re)build a node's inner DOM, reusing its <video>. */
+  private renderNode(nv: NV) {
+    const n = nv.n;
+    const el = nv.el;
+    const kids: (HTMLElement | null)[] = [];
+    if (n.kind === 'source') {
+      const src = store.source(n.sourceId);
+      const strips = n.sourceId ? store.stripsOf(n.sourceId) : [];
+      const stills = n.sourceId ? this.stillsOf(n.sourceId) : 0;
+      const D = src?.duration || Math.max(1, ...strips.map((s) => s.end));
+      el.classList.toggle('group', strips.length + stills > 0);
+      const media = h('div', { class: 'media', style: { height: n.h + 'px' } }, nv.video!,
+        h('span', { class: 'chip media-chip' }, dur(src?.duration ?? 0)),
+        h('div', { class: 'ov' },
+          h('button', { class: 'pb', onclick: () => n.sourceId && this.onEditMarkers(n.sourceId) }, icon('markers', 13, 1.7), 'Markers'),
+          strips.length + stills ? h('button', { class: 'pb ghost', onclick: () => this.enter(n.id) }, icon('enter', 13, 1.7), 'Enter') : null,
+        ),
+      );
+      const bar = h('div', { class: 'bar' }, ...strips.map((s) => h('div', {
+        class: 'seg', style: { left: (s.start / D) * 100 + '%', width: Math.max(0.6, ((s.end - s.start) / D) * 100) + '%', background: s.color },
+      })));
+      const foot = h('div', { class: 'foot' },
+        h('div', { class: 'foot-row' },
+          h('span', { class: 'nm' + (strips.length ? '' : ' dim') }, src?.name ?? 'Missing video'),
+          h('span', { class: 'chip' }, strips.length + stills ? [strips.length && `${strips.length} clip${strips.length > 1 ? 's' : ''}`, stills && `${stills} still${stills > 1 ? 's' : ''}`].filter(Boolean).join(' · ') : 'no markers'),
+        ),
+        bar,
+      );
+      kids.push(h('div', { class: 'stack' }), h('div', { class: 'card' }, media, foot));
+    } else if (n.kind === 'clip') {
+      const s = store.strip(n.stripId);
+      const src = store.source(n.sourceId);
+      const color = s?.color ?? '#888';
+      el.style.setProperty('--c', color);
+      const notes = h('div', { class: 'notes' });
+      for (const info of s?.infos ?? []) {
+        if (!info.html) continue;
+        notes.append(h('div', { class: 'note', dataset: { s: String(info.start), e: String(info.end) }, html: info.html }));
+      }
+      nv.notes = notes;
+      kids.push(h('div', { class: 'card' },
+        h('div', { class: 'hd' }, h('span', { class: 'dot', style: { background: color } }),
+          h('span', { class: 'nm' }, s?.label || src?.name || 'Clip'),
+          s?.crop ? h('span', { class: 'chip' }, 'crop') : null,
+          h('span', { class: 'chip' }, dur(s ? s.end - s.start : 0))),
+        h('div', { class: 'media', style: { height: n.h + 'px' } }, nv.video!),
+        notes.childElementCount ? notes : null,
+      ));
+    } else if (n.kind === 'image') {
+      const img = h('img', { src: n.path ? fileUrl(n.path) : '', draggable: false, alt: '' });
+      img.addEventListener('load', () => {
+        if (!n.aspect && img.naturalWidth) { n.aspect = img.naturalWidth / img.naturalHeight; n.h = n.w / n.aspect; media.style.height = n.h + 'px'; store.touch(); }
+      });
+      const media = h('div', { class: 'media img', style: { height: n.h + 'px' } }, img,
+        h('span', { class: 'chip img-name' }, n.sourceId && n.time !== undefined ? `${store.source(n.sourceId)?.name ?? ''} · ${dur(n.time)}` : n.name ?? ''));
+      kids.push(h('div', { class: 'card imgcard' }, media));
+    } else {
+      const body = h('div', { class: 'tbody', html: n.html || '' });
+      nv.body = body;
+      kids.push(h('div', { class: 'card textcard', style: n.color ? { '--c': n.color } as any : undefined }, body));
+    }
+    kids.push(h('div', { class: 'port l' }), h('div', { class: 'port r' }), h('div', { class: 'rs' }));
+    if (n.loop) kids.push(h('div', { class: 'loop-badge' }, icon('loop', 11, 1.8)));
+    el.replaceChildren(...kids.filter(Boolean) as HTMLElement[]);
+    el.classList.toggle('sel', this.sel.has(n.id));
+    if (nv.video) this.setSource(nv);
+  }
+
+  private place(nv: NV) {
+    const s = nv.el.style;
+    s.left = nv.n.x + 'px';
+    s.top = nv.n.y + 'px';
+    s.width = nv.n.w + 'px';
+  }
+
+  private setSource(nv: NV) {
+    const n = nv.n;
+    const v = nv.video!;
+    let url = '';
+    let range: [number, number] | null = null;
+    let crop = null;
+    if (n.kind === 'source') {
+      const src = store.source(n.sourceId);
+      if (src) url = fileUrl(src.path);
+    } else {
+      const s = store.strip(n.stripId);
+      const src = store.source(n.sourceId);
+      if (s && src) {
+        const c = this.p.clips[s.id];
+        if (c && c.key === clipKey(s, src)) url = fileUrl(c.path);
+        else {
+          url = fileUrl(src.path) + `#t=${s.start.toFixed(2)}`;
+          range = [s.start, s.end];
+          crop = s.crop;
+        }
+      }
+    }
+    nv.range = range;
+    v.loop = !range;
+    if (crop) {
+      Object.assign(v.style, {
+        width: 100 / crop.w + '%', height: 100 / crop.h + '%',
+        left: (-crop.x / crop.w) * 100 + '%', top: (-crop.y / crop.h) * 100 + '%', objectFit: 'fill',
+      });
+    } else Object.assign(v.style, { width: '100%', height: '100%', left: '0', top: '0', objectFit: 'cover' });
+    if (nv.wantUrl !== url) {
+      nv.wantUrl = url;
+      if (v.getAttribute('src')) this.loadVideo(nv);
+    }
+  }
+
+  private loadVideo(nv: NV) {
+    const v = nv.video;
+    if (!v || !nv.wantUrl || v.getAttribute('src') === nv.wantUrl) return;
+    v.src = nv.wantUrl;
+  }
+
+  private onMeta(nv: NV) {
+    const n = nv.n;
+    const v = nv.video!;
+    if (n.kind === 'source' && v.videoWidth) {
+      const src = store.source(n.sourceId);
+      if (src && (!src.width || !src.duration)) {
+        src.width = v.videoWidth;
+        src.height = v.videoHeight;
+        src.duration = v.duration || src.duration;
+        n.aspect = v.videoWidth / v.videoHeight;
+        n.h = n.w / n.aspect;
+        this.renderNode(nv);
+        store.touch();
+      }
+    }
+  }
+
+  private onTime(nv: NV) {
+    const v = nv.video!;
+    if (nv.range) {
+      const [a, b] = nv.range;
+      if (v.currentTime >= b || v.currentTime < a - 0.3) v.currentTime = a;
+    }
+    if (nv.notes && nv.notes.childElementCount) {
+      const s = store.strip(nv.n.stripId);
+      if (!s) return;
+      const t = nv.range ? v.currentTime : s.start + v.currentTime;
+      for (const el of nv.notes.children as HTMLCollectionOf<HTMLElement>) {
+        el.classList.toggle('on', t >= +el.dataset.s! && t < +el.dataset.e!);
+      }
+    }
+  }
+
+  private updatePlay(nv: NV) {
+    const v = nv.video;
+    if (!v) return;
+    const want = this.active && nv.visible && (nv.hover || !!nv.n.loop || this.playAll);
+    if (want) {
+      this.loadVideo(nv);
+      if (v.paused) v.play().catch(() => {});
+    } else if (!v.paused) v.pause();
+  }
+
+  private togglePlayAll() {
+    this.playAll = !this.playAll;
+    this.playBtn.classList.toggle('on', this.playAll);
+    for (const nv of this.nvs.values()) this.updatePlay(nv);
+  }
+
+  // ───────────────────────── frames ─────────────────────────
+
+  private buildFrame(f: GFrame): HTMLElement {
+    const el = h('div', { class: 'frame', dataset: { id: f.id } },
+      h('div', { class: 'frame-title' }, h('span', { class: 'dot' }), h('span', { class: 'ft-text' }, f.title)),
+      h('div', { class: 'rs' }),
+    );
+    this.styleFrame(el, f);
+    this.fvs.set(f.id, el);
+    return el;
+  }
+
+  private styleFrame(el: HTMLElement, f: GFrame) {
+    Object.assign(el.style, { left: f.x + 'px', top: f.y + 'px', width: f.w + 'px', height: f.h + 'px' });
+    el.style.setProperty('--c', f.color);
+    el.classList.toggle('sel', this.sel.has(f.id));
+  }
+
+  private frame(id: string) { return this.p.graph.frames.find((f) => f.id === id); }
+
+  /** Smallest frame in scope containing the point. */
+  private frameAt(x: number, y: number, exclude?: Set<string>): GFrame | null {
+    let best: GFrame | null = null;
+    for (const f of this.p.graph.frames) {
+      if (f.parent !== this.scope || exclude?.has(f.id)) continue;
+      if (x >= f.x && x <= f.x + f.w && y >= f.y && y <= f.y + f.h && (!best || f.w * f.h < best.w * best.h)) best = f;
+    }
+    return best;
+  }
+
+  private nodeCenter(n: GNode) {
+    const nv = this.nvs.get(n.id);
+    return { x: n.x + (nv?.bw ?? n.w) / 2, y: n.y + Math.min(nv?.bh ?? n.h, n.h + 30) / 2 };
+  }
+
+  frameSelection() {
+    const nodes = [...this.sel].map((id) => this.nvs.get(id)).filter(Boolean) as NV[];
+    if (!nodes.length) { toast('Select some nodes to frame'); return; }
+    store.checkpoint();
+    const b = this.bounds(nodes);
+    const pad = 28;
+    const f: GFrame = {
+      id: uid(), parent: this.scope, x: b.x - pad, y: b.y - pad, w: b.w + pad * 2, h: b.h + pad * 2,
+      color: PALETTE[this.p.graph.frames.length % (PALETTE.length - 1)], title: 'Frame',
+    };
+    this.p.graph.frames.push(f);
+    for (const nv of nodes) nv.n.frameId = f.id;
+    this.framesL.append(this.buildFrame(f));
+    this.sel = new Set([f.id]);
+    this.refreshSel();
+    store.commit('graph');
+    this.renameFrame(f);
+  }
+
+  private async renameFrame(f: GFrame) {
+    const t = await promptBox('Frame title', f.title, 'Rename');
+    if (!t) return;
+    store.checkpoint();
+    f.title = t;
+    const el = this.fvs.get(f.id);
+    el?.querySelector('.ft-text')?.replaceChildren(t);
+    store.commit('graph');
+  }
+
+  // ───────────────────────── links ─────────────────────────
+
+  private drawLinks = rafThrottle(() => {
+    const colors = new Set<string>(['#8a8a93', '#4d9fff']);
+    const parts: string[] = [];
+    for (const l of this.p.graph.links) {
+      const a = this.nvs.get(l.from);
+      const b = this.nvs.get(l.to);
+      if (!a || !b) continue;
+      const d = this.linkPath(a, b);
+      const sel = this.selLink === l.id;
+      const c = sel ? '#4d9fff' : l.color ?? '#8a8a93';
+      colors.add(c);
+      parts.push(`<g data-link="${l.id}"><path class="link-hit" d="${d}"/><path class="link${sel ? ' sel' : ''}" d="${d}" stroke="${c}" marker-end="url(#ar-${c.slice(1)})"/></g>`);
+    }
+    const defs = [...colors].map((c) =>
+      `<marker id="ar-${c.slice(1)}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1L9 5L0 9z" fill="${c}"/></marker>`).join('');
+    this.svg.innerHTML = `<defs>${defs}</defs>${parts.join('')}`;
+    if (this.tempLink) this.svg.append(this.tempLink);
+  });
+
+  private linkPath(a: NV, b: NV): string {
+    const A = { x: a.n.x, y: a.n.y, w: a.bw, h: a.bh };
+    const B = { x: b.n.x, y: b.n.y, w: b.bw, h: b.bh };
+    let x1, y1, x2, y2, n1, n2;
+    if (B.x > A.x + A.w) { x1 = A.x + A.w; y1 = A.y + A.h / 2; x2 = B.x; y2 = B.y + B.h / 2; n1 = [1, 0]; n2 = [-1, 0]; }
+    else if (B.x + B.w < A.x) { x1 = A.x; y1 = A.y + A.h / 2; x2 = B.x + B.w; y2 = B.y + B.h / 2; n1 = [-1, 0]; n2 = [1, 0]; }
+    else if (B.y > A.y + A.h) { x1 = A.x + A.w / 2; y1 = A.y + A.h; x2 = B.x + B.w / 2; y2 = B.y; n1 = [0, 1]; n2 = [0, -1]; }
+    else { x1 = A.x + A.w / 2; y1 = A.y; x2 = B.x + B.w / 2; y2 = B.y + B.h; n1 = [0, -1]; n2 = [0, 1]; }
+    return this.curve(x1, y1, x2, y2, n1, n2);
+  }
+
+  private curve(x1: number, y1: number, x2: number, y2: number, n1: number[], n2: number[]) {
+    const c = Math.max(30, Math.hypot(x2 - x1, y2 - y1) * 0.38);
+    return `M${x1} ${y1} C${x1 + n1[0] * c} ${y1 + n1[1] * c} ${x2 + n2[0] * c} ${y2 + n2[1] * c} ${x2} ${y2}`;
+  }
+
+  private pruneLinks() {
+    const ids = new Set(this.p.graph.nodes.map((n) => n.id));
+    this.p.graph.links = this.p.graph.links.filter((l) => ids.has(l.from) && ids.has(l.to));
+  }
+
+  // ───────────────────────── view ─────────────────────────
+
+  private applyView = () => {
+    const { x, y, z } = this.view;
+    this.world.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${z})`;
+    let g = GRID * z;
+    while (g < 10) g *= 4;
+    this.el.style.backgroundSize = `${g}px ${g}px`;
+    this.el.style.backgroundPosition = `${x}px ${y}px`;
+    this.el.classList.toggle('lod-mid', z < 0.6);
+    this.el.classList.toggle('lod-far', z < 0.25);
+    this.zoomLabel.textContent = Math.round(z * 100) + '%';
+    this.world.classList.add('moving');
+    clearTimeout(this.settle);
+    this.settle = window.setTimeout(() => {
+      this.world.classList.remove('moving');
+      if (store.p) { store.p.graph.views[this.scopeKey] = { ...this.view }; store.touch(); }
+    }, 180);
+    this.cull();
+    this.drawMini();
+    this.positionEditBar();
+  };
+
+  private cull = rafThrottle(() => {
+    const W = this.el.clientWidth;
+    const H = this.el.clientHeight;
+    const { x, y, z } = this.view;
+    const m = 120;
+    for (const nv of this.nvs.values()) {
+      const sx = nv.n.x * z + x;
+      const sy = nv.n.y * z + y;
+      const vis = sx + nv.bw * z > -m && sy + nv.bh * z > -m && sx < W + m && sy < H + m;
+      if (vis && !nv.visible) this.loadVideo(nv);
+      if (vis !== nv.visible) { nv.visible = vis; this.updatePlay(nv); }
+    }
+  });
+
+  private toWorld(cx: number, cy: number) {
+    const r = this.el.getBoundingClientRect();
+    return { x: (cx - r.left - this.view.x) / this.view.z, y: (cy - r.top - this.view.y) / this.view.z };
+  }
+
+  private zoomAt(cx: number, cy: number, z: number) {
+    const r = this.el.getBoundingClientRect();
+    const px = cx - r.left;
+    const py = cy - r.top;
+    const nz = clamp(z, 0.04, 4);
+    const k = nz / this.view.z;
+    this.view = { x: px - (px - this.view.x) * k, y: py - (py - this.view.y) * k, z: nz };
+    this.applyView();
+  }
+
+  private bounds(nvs: NV[], frames: GFrame[] = []) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const nv of nvs) {
+      x0 = Math.min(x0, nv.n.x); y0 = Math.min(y0, nv.n.y);
+      x1 = Math.max(x1, nv.n.x + nv.bw); y1 = Math.max(y1, nv.n.y + nv.bh);
+    }
+    for (const f of frames) {
+      x0 = Math.min(x0, f.x); y0 = Math.min(y0, f.y - 30);
+      x1 = Math.max(x1, f.x + f.w); y1 = Math.max(y1, f.y + f.h);
+    }
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  fit(animate = true) {
+    const nvs = [...this.nvs.values()];
+    const frames = this.p.graph.frames.filter((f) => f.parent === this.scope);
+    const W = this.el.clientWidth || 1200;
+    const H = this.el.clientHeight || 800;
+    if (!nvs.length && !frames.length) {
+      this.view = { x: W / 2, y: H / 2, z: 1 };
+      this.applyView();
+      return;
+    }
+    const b = this.bounds(nvs, frames);
+    const z = clamp(Math.min((W - 160) / b.w, (H - 200) / b.h), 0.05, 1.2);
+    const target = { x: (W - b.w * z) / 2 - b.x * z, y: (H - b.h * z) / 2 - b.y * z + 20, z };
+    if (!animate) { this.view = target; this.applyView(); return; }
+    const from = { ...this.view };
+    const t0 = performance.now();
+    const step = (t: number) => {
+      const k = Math.min(1, (t - t0) / 260);
+      const e = 1 - Math.pow(1 - k, 3);
+      this.view = { x: from.x + (target.x - from.x) * e, y: from.y + (target.y - from.y) * e, z: from.z + (target.z - from.z) * e };
+      this.applyView();
+      if (k < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  private drawMini = rafThrottle(() => {
+    const c = this.mini;
+    const ctx = c.getContext('2d')!;
+    ctx.clearRect(0, 0, c.width, c.height);
+    const nvs = [...this.nvs.values()];
+    const frames = this.p.graph.frames.filter((f) => f.parent === this.scope);
+    const W = this.el.clientWidth;
+    const H = this.el.clientHeight;
+    const vp = { x: -this.view.x / this.view.z, y: -this.view.y / this.view.z, w: W / this.view.z, h: H / this.view.z };
+    let b = nvs.length || frames.length ? this.bounds(nvs, frames) : vp;
+    const x0 = Math.min(b.x, vp.x), y0 = Math.min(b.y, vp.y);
+    b = { x: x0, y: y0, w: Math.max(b.x + b.w, vp.x + vp.w) - x0, h: Math.max(b.y + b.h, vp.y + vp.h) - y0 };
+    const s = Math.min((c.width - 24) / b.w, (c.height - 24) / b.h);
+    const ox = (c.width - b.w * s) / 2 - b.x * s;
+    const oy = (c.height - b.h * s) / 2 - b.y * s;
+    (this.mini as any)._map = { s, ox, oy };
+    for (const f of frames) {
+      ctx.fillStyle = f.color + '22';
+      ctx.strokeStyle = f.color + 'aa';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(ox + f.x * s, oy + f.y * s, f.w * s, f.h * s);
+      ctx.strokeRect(ox + f.x * s, oy + f.y * s, f.w * s, f.h * s);
+    }
+    for (const nv of nvs) {
+      ctx.fillStyle = nv.n.kind === 'text' ? '#5c5c64' : '#8a8a93';
+      ctx.fillRect(ox + nv.n.x * s, oy + nv.n.y * s, Math.max(2, nv.bw * s), Math.max(2, nv.bh * s));
+    }
+    ctx.strokeStyle = '#ececef';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(ox + vp.x * s, oy + vp.y * s, vp.w * s, vp.h * s);
+  });
+
+  private onMini = (e: PointerEvent) => {
+    e.stopPropagation();
+    const go = (ev: PointerEvent) => {
+      const m = (this.mini as any)._map;
+      if (!m) return;
+      const r = this.mini.getBoundingClientRect();
+      const k = this.mini.width / r.width;
+      const wx = ((ev.clientX - r.left) * k - m.ox) / m.s;
+      const wy = ((ev.clientY - r.top) * k - m.oy) / m.s;
+      this.view.x = this.el.clientWidth / 2 - wx * this.view.z;
+      this.view.y = this.el.clientHeight / 2 - wy * this.view.z;
+      this.applyView();
+    };
+    go(e);
+    this.mini.setPointerCapture(e.pointerId);
+    const up = () => { this.mini.removeEventListener('pointermove', go); this.mini.removeEventListener('pointerup', up); };
+    this.mini.addEventListener('pointermove', go);
+    this.mini.addEventListener('pointerup', up);
+  };
+
+  // ───────────────────────── input ─────────────────────────
+
+  private onWheel = (e: WheelEvent) => {
+    if ((e.target as HTMLElement).closest('.cv-ui')) return;
+    if (this.editing && (e.target as HTMLElement).closest('.tbody')) return;
+    e.preventDefault();
+    if (e.shiftKey) {
+      this.view.x -= e.deltaY + e.deltaX;
+      this.applyView();
+      return;
+    }
+    const k = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0016));
+    this.zoomAt(e.clientX, e.clientY, this.view.z * k);
+  };
+
+  private drag(e: PointerEvent, move: (ev: PointerEvent, dx: number, dy: number) => void, up?: (ev: PointerEvent, moved: boolean) => void, slop = 3) {
+    const sx = e.clientX;
+    const sy = e.clientY;
+    let moved = false;
+    this.el.setPointerCapture(e.pointerId);
+    const mv = (ev: PointerEvent) => {
+      const dx = ev.clientX - sx;
+      const dy = ev.clientY - sy;
+      if (!moved && Math.hypot(dx, dy) < slop) return;
+      moved = true;
+      move(ev, dx, dy);
+    };
+    const end = (ev: PointerEvent) => {
+      this.el.removeEventListener('pointermove', mv);
+      this.el.removeEventListener('pointerup', end);
+      this.el.removeEventListener('pointercancel', end);
+      up?.(ev, moved);
+    };
+    this.el.addEventListener('pointermove', mv);
+    this.el.addEventListener('pointerup', end);
+    this.el.addEventListener('pointercancel', end);
+  }
+
+  private onDown = (e: PointerEvent) => {
+    const t = e.target as HTMLElement;
+    if (t.closest('.cv-ui')) return;
+    if (this.editing) {
+      if (t.closest(`[data-id="${this.editing.id}"] .tbody`)) return;
+      this.stopEditing();
+    }
+    closeMenu();
+    this.el.focus({ preventScroll: true });
+
+    if (e.button === 1 || e.button === 2 || (e.button === 0 && this.spaceDown)) {
+      e.preventDefault();
+      const v0 = { ...this.view };
+      this.el.classList.add('panning');
+      this.drag(e, (_ev, dx, dy) => {
+        this.view.x = v0.x + dx;
+        this.view.y = v0.y + dy;
+        this.applyView();
+      }, (ev, moved) => {
+        this.el.classList.remove('panning');
+        if (!moved && e.button === 2) this.openContext(ev);
+      }, e.button === 2 ? 10 : 3);
+      return;
+    }
+    if (e.button !== 0) return;
+    if (t.closest('.ov button')) return;
+
+    const nodeEl = t.closest<HTMLElement>('.node');
+    const frameEl = t.closest<HTMLElement>('.frame');
+    const linkG = t.closest('[data-link]');
+
+    if (t.classList.contains('port') && nodeEl) return this.startLink(e, nodeEl.dataset.id!);
+    if (t.classList.contains('rs')) {
+      if (nodeEl) return this.startResizeNode(e, nodeEl.dataset.id!);
+      if (frameEl) return this.startResizeFrame(e, frameEl.dataset.id!);
+    }
+    const id = nodeEl?.dataset.id ?? frameEl?.dataset.id;
+    if (id) {
+      const wasSel = this.sel.has(id);
+      if (e.shiftKey || e.ctrlKey) {
+        if (wasSel) this.sel.delete(id); else this.sel.add(id);
+      } else if (!wasSel) this.sel = new Set([id]);
+      this.selLink = null;
+      this.refreshSel();
+      this.startMove(e, (moved) => {
+        if (!moved && wasSel && !e.shiftKey && !e.ctrlKey) { this.sel = new Set([id]); this.refreshSel(); }
+      });
+      return;
+    }
+    if (linkG) {
+      this.selLink = linkG.getAttribute('data-link');
+      this.sel.clear();
+      this.refreshSel();
+      this.drawLinks();
+      return;
+    }
+    if (!e.shiftKey) { this.sel.clear(); this.selLink = null; this.refreshSel(); this.drawLinks(); }
+    this.startMarquee(e);
+  };
+
+  private refreshSel() {
+    for (const [id, nv] of this.nvs) nv.el.classList.toggle('sel', this.sel.has(id));
+    for (const [id, el] of this.fvs) el.classList.toggle('sel', this.sel.has(id));
+  }
+
+  private startMove(e: PointerEvent, done: (moved: boolean) => void) {
+    const frames = [...this.sel].map((id) => this.frame(id)).filter(Boolean) as GFrame[];
+    const fids = new Set(frames.map((f) => f.id));
+    const nodes = new Map<string, NV>();
+    for (const id of this.sel) { const nv = this.nvs.get(id); if (nv) nodes.set(id, nv); }
+    for (const nv of this.nvs.values()) if (nv.n.frameId && fids.has(nv.n.frameId)) nodes.set(nv.n.id, nv);
+    const o = new Map<string, { x: number; y: number }>();
+    for (const nv of nodes.values()) o.set(nv.n.id, { x: nv.n.x, y: nv.n.y });
+    for (const f of frames) o.set(f.id, { x: f.x, y: f.y });
+    const free = [...nodes.values()].filter((nv) => !(nv.n.frameId && fids.has(nv.n.frameId)));
+    let target: HTMLElement | null = null;
+    let cp = false;
+
+    this.drag(e, (_ev, dx, dy) => {
+      if (!cp) { store.checkpoint(); cp = true; this.el.classList.add('dragging'); }
+      const z = this.view.z;
+      for (const nv of nodes.values()) {
+        const p0 = o.get(nv.n.id)!;
+        nv.n.x = p0.x + dx / z;
+        nv.n.y = p0.y + dy / z;
+        this.place(nv);
+      }
+      for (const f of frames) {
+        const p0 = o.get(f.id)!;
+        f.x = p0.x + dx / z;
+        f.y = p0.y + dy / z;
+        this.styleFrame(this.fvs.get(f.id)!, f);
+      }
+      if (free.length) {
+        const c = this.nodeCenter(free[0].n);
+        const f = this.frameAt(c.x, c.y, fids);
+        const el = f ? this.fvs.get(f.id)! : null;
+        if (el !== target) { target?.classList.remove('drop'); el?.classList.add('drop'); target = el; }
+      }
+      this.drawLinks();
+    }, (_ev, moved) => {
+      target?.classList.remove('drop');
+      this.el.classList.remove('dragging');
+      if (moved) {
+        for (const nv of free) {
+          const c = this.nodeCenter(nv.n);
+          nv.n.frameId = this.frameAt(c.x, c.y, fids)?.id ?? null;
+        }
+        store.commit('graph');
+        this.drawMini();
+        this.cull();
+      }
+      done(moved);
+    });
+  }
+
+  private startResizeNode(e: PointerEvent, id: string) {
+    const nv = this.nvs.get(id);
+    if (!nv) return;
+    const w0 = nv.n.w;
+    let cp = false;
+    this.drag(e, (_ev, dx) => {
+      if (!cp) { store.checkpoint(); cp = true; }
+      const w = Math.max(nv.n.kind === 'text' ? 140 : 120, w0 + dx / this.view.z);
+      nv.n.w = w;
+      if (nv.n.kind !== 'text') {
+        nv.n.h = w / (nv.n.aspect || 16 / 9);
+        const m = nv.el.querySelector<HTMLElement>('.media');
+        if (m) m.style.height = nv.n.h + 'px';
+      }
+      this.place(nv);
+    }, (_ev, moved) => { if (moved) store.commit('graph'); });
+  }
+
+  private startResizeFrame(e: PointerEvent, id: string) {
+    const f = this.frame(id);
+    if (!f) return;
+    const w0 = f.w, h0 = f.h;
+    let cp = false;
+    this.drag(e, (_ev, dx, dy) => {
+      if (!cp) { store.checkpoint(); cp = true; }
+      f.w = Math.max(160, w0 + dx / this.view.z);
+      f.h = Math.max(100, h0 + dy / this.view.z);
+      this.styleFrame(this.fvs.get(id)!, f);
+    }, (_ev, moved) => {
+      if (!moved) return;
+      for (const nv of this.nvs.values()) {
+        const c = this.nodeCenter(nv.n);
+        const inside = c.x >= f.x && c.x <= f.x + f.w && c.y >= f.y && c.y <= f.y + f.h;
+        if (inside && !nv.n.frameId) nv.n.frameId = f.id;
+        else if (!inside && nv.n.frameId === f.id) nv.n.frameId = null;
+      }
+      store.commit('graph');
+    });
+  }
+
+  private startLink(e: PointerEvent, from: string) {
+    const a = this.nvs.get(from)!;
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.classList.add('link', 'temp');
+    path.setAttribute('stroke', '#4d9fff');
+    path.setAttribute('marker-end', 'url(#ar-4d9fff)');
+    this.tempLink = path;
+    this.svg.append(path);
+    const right = (e.target as HTMLElement).classList.contains('r');
+    const x1 = right ? a.n.x + a.bw : a.n.x;
+    const y1 = a.n.y + a.bh / 2;
+    this.drag(e, (ev) => {
+      const p = this.toWorld(ev.clientX, ev.clientY);
+      path.setAttribute('d', this.curve(x1, y1, p.x, p.y, [right ? 1 : -1, 0], [0, 0]));
+    }, (ev) => {
+      path.remove();
+      this.tempLink = null;
+      const hit = document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>('.node');
+      const to = hit?.dataset.id;
+      if (!to || to === from) return;
+      if (this.p.graph.links.some((l) => (l.from === from && l.to === to) || (l.from === to && l.to === from))) return;
+      store.checkpoint();
+      this.p.graph.links.push({ id: uid(), from, to });
+      store.commit('graph');
+      this.drawLinks();
+    });
+  }
+
+  private startMarquee(e: PointerEvent) {
+    const r = this.el.getBoundingClientRect();
+    const sx = e.clientX - r.left;
+    const sy = e.clientY - r.top;
+    const base = new Set(this.sel);
+    this.drag(e, (ev) => {
+      const x = ev.clientX - r.left;
+      const y = ev.clientY - r.top;
+      const m = { x: Math.min(sx, x), y: Math.min(sy, y), w: Math.abs(x - sx), h: Math.abs(y - sy) };
+      Object.assign(this.marquee.style, { display: 'block', left: m.x + 'px', top: m.y + 'px', width: m.w + 'px', height: m.h + 'px' });
+      const { x: vx, y: vy, z } = this.view;
+      const wx0 = (m.x - vx) / z, wy0 = (m.y - vy) / z, wx1 = (m.x + m.w - vx) / z, wy1 = (m.y + m.h - vy) / z;
+      this.sel = new Set(base);
+      for (const nv of this.nvs.values()) {
+        const n = nv.n;
+        if (n.x < wx1 && n.x + nv.bw > wx0 && n.y < wy1 && n.y + nv.bh > wy0) this.sel.add(n.id);
+      }
+      for (const f of this.p.graph.frames) {
+        if (f.parent === this.scope && f.x >= wx0 && f.y >= wy0 && f.x + f.w <= wx1 && f.y + f.h <= wy1) this.sel.add(f.id);
+      }
+      this.refreshSel();
+    }, () => { this.marquee.style.display = 'none'; });
+  }
+
+  private onDbl = (e: MouseEvent) => {
+    const t = e.target as HTMLElement;
+    if (t.closest('.cv-ui') || t.closest('.ov')) return;
+    const nodeEl = t.closest<HTMLElement>('.node');
+    if (nodeEl) {
+      const n = store.node(nodeEl.dataset.id);
+      if (!n) return;
+      if (n.kind === 'text') this.startEditing(n.id);
+      else if (n.kind === 'clip') this.onEditMarkers(n.sourceId!, n.stripId);
+      else if (n.kind === 'image') { if (n.sourceId) this.onEditMarkers(n.sourceId); }
+      else if (n.sourceId && this.hasGroup(n.sourceId)) this.enter(n.id);
+      else if (n.sourceId) this.onEditMarkers(n.sourceId);
+      return;
+    }
+    const frameEl = t.closest<HTMLElement>('.frame');
+    if (frameEl && t.closest('.frame-title')) {
+      const f = this.frame(frameEl.dataset.id!);
+      if (f) this.renameFrame(f);
+      return;
+    }
+    const p = this.toWorld(e.clientX, e.clientY);
+    this.addText(p);
+  };
+
+  // ───────────────────────── text notes ─────────────────────────
+
+  addText(at?: { x: number; y: number }) {
+    if (!at) at = this.toWorld(this.el.getBoundingClientRect().left + this.el.clientWidth / 2 - 130, this.el.getBoundingClientRect().top + this.el.clientHeight / 2 - 40);
+    store.checkpoint();
+    const n: GNode = { id: uid(), kind: 'text', parent: this.scope, x: at.x, y: at.y, w: 260, h: 0, html: '' };
+    const f = this.frameAt(at.x, at.y);
+    n.frameId = f?.id ?? null;
+    this.p.graph.nodes.push(n);
+    this.addNV(n);
+    this.sel = new Set([n.id]);
+    this.refreshSel();
+    this.updateChrome();
+    store.commit('graph');
+    this.startEditing(n.id);
+  }
+
+  private startEditing(id: string) {
+    const nv = this.nvs.get(id);
+    if (!nv?.body) return;
+    this.stopEditing();
+    const body = nv.body;
+    const bar = richToolbar(() => body);
+    bar.classList.add('cv-ui', 'float-bar');
+    this.el.append(bar);
+    const ed: Editing = { id, bar, cp: false, cleanup: () => {} };
+    ed.cleanup = makeEditable(body, (html) => {
+      if (!ed.cp) { store.checkpoint(); ed.cp = true; }
+      nv.n.html = html;
+      store.touch();
+      this.positionEditBar();
+    }, bar);
+    this.editing = ed;
+    nv.el.classList.add('editing');
+    body.focus();
+    const r = document.createRange();
+    r.selectNodeContents(body);
+    r.collapse(false);
+    const s = getSelection()!;
+    s.removeAllRanges();
+    s.addRange(r);
+    this.positionEditBar();
+  }
+
+  private positionEditBar() {
+    if (!this.editing) return;
+    const nv = this.nvs.get(this.editing.id);
+    if (!nv) return;
+    const { x, y, z } = this.view;
+    this.editing.bar.style.left = Math.max(8, nv.n.x * z + x) + 'px';
+    this.editing.bar.style.top = Math.max(56, nv.n.y * z + y - 44) + 'px';
+  }
+
+  private stopEditing(commit = true) {
+    const ed = this.editing;
+    if (!ed) return;
+    this.editing = null;
+    ed.cleanup();
+    ed.bar.remove();
+    const nv = this.nvs.get(ed.id);
+    nv?.el.classList.remove('editing');
+    getSelection()?.removeAllRanges();
+    if (!commit || !nv) return;
+    if (!nv.n.html) {
+      this.p.graph.nodes = this.p.graph.nodes.filter((n) => n.id !== ed.id);
+      this.pruneLinks();
+      this.removeNV(ed.id);
+      this.drawLinks();
+      store.commit('graph');
+    } else if (ed.cp) store.commit('graph');
+  }
+
+  private removeNV(id: string) {
+    const nv = this.nvs.get(id);
+    if (!nv) return;
+    this.ro.unobserve(nv.el);
+    nv.video?.pause();
+    nv.el.remove();
+    this.nvs.delete(id);
+    this.sel.delete(id);
+    this.updateChrome();
+  }
+
+  // ───────────────────────── groups ─────────────────────────
+
+  explode(groupId: string) {
+    const g = store.node(groupId);
+    if (!g) return;
+    this.stopEditing();
+    store.checkpoint();
+    const p = this.p;
+    const kids = p.graph.nodes.filter((n) => n.parent === g.id);
+    const frames = p.graph.frames.filter((f) => f.parent === g.id);
+    if (kids.length || frames.length) {
+      const minX = Math.min(...kids.map((n) => n.x), ...frames.map((f) => f.x));
+      const minY = Math.min(...kids.map((n) => n.y), ...frames.map((f) => f.y));
+      const dx = g.x - minX;
+      const dy = g.y - minY;
+      for (const n of kids) {
+        n.parent = g.parent;
+        n.x += dx;
+        n.y += dy;
+        if (!n.frameId) n.frameId = g.frameId ?? null;
+      }
+      for (const f of frames) { f.parent = g.parent; f.x += dx; f.y += dy; }
+      this.makeRoom(g, kids, frames);
+    }
+    g.exploded = true;
+    if (this.scope === g.id) {
+      this.p.graph.views[this.scopeKey] = { ...this.view };
+      this.scope = g.parent;
+    }
+    this.sel = new Set(kids.map((n) => n.id));
+    store.commit('graph');
+    this.rebuild(true);
+    toast(`Exploded ${kids.length} clip${kids.length === 1 ? '' : 's'} onto the canvas`, 'ok');
+  }
+
+  /**
+   * After exploding group `g`, push neighbours right/down so the spilled clips don't overlap them,
+   * and grow the host frame to contain them.
+   */
+  private makeRoom(g: GNode, kids: GNode[], innerFrames: GFrame[]) {
+    const p = this.p;
+    const GAP = 44;
+    const est = (n: GNode) => n.y + n.h + 40 + (n.kind === 'clip' ? (store.strip(n.stripId)?.infos.filter((i) => i.html).length ?? 0) * 56 : 80);
+    const moved = new Set<string>([...kids.map((n) => n.id), ...innerFrames.map((f) => f.id), g.id]);
+    const right = Math.max(...kids.map((n) => n.x + n.w), ...innerFrames.map((f) => f.x + f.w));
+    const bottom = Math.max(...kids.map(est), ...innerFrames.map((f) => f.y + f.h));
+    const gw = this.nvs.get(g.id)?.bw ?? g.w;
+    const gh = this.nvs.get(g.id)?.bh ?? g.h + 48;
+    const dx = Math.max(0, right - (g.x + gw));
+    const dy = Math.max(0, bottom - (g.y + gh));
+    const vOverlap = (y: number, h: number) => y < bottom && y + h > g.y;
+    const hOverlap = (x: number, w: number) => x < right && x + w > g.x;
+    const nodeH = (n: GNode) => this.nvs.get(n.id)?.bh ?? n.h + 60;
+    const nodeW = (n: GNode) => this.nvs.get(n.id)?.bw ?? n.w;
+
+    // 1. siblings in the same container (host frame, or loose in the scope)
+    for (const n of p.graph.nodes) {
+      if (moved.has(n.id) || n.parent !== g.parent || (n.frameId ?? null) !== (g.frameId ?? null)) continue;
+      if (n.x >= g.x + gw - 1 && vOverlap(n.y, nodeH(n))) { n.x += dx; continue; }
+      if (n.y >= g.y + gh - 1 && hOverlap(n.x, nodeW(n))) n.y += dy;
+    }
+
+    // 2. the host frame grows; everything beside / below it in the scope shifts by the growth
+    const host = g.frameId ? p.graph.frames.find((f) => f.id === g.frameId) : null;
+    if (!host) return;
+    const oldR = host.x + host.w;
+    const oldB = host.y + host.h;
+    let maxR = host.x, maxB = host.y;
+    for (const n of p.graph.nodes) {
+      if (n.frameId !== host.id || n.parent !== g.parent) continue;
+      maxR = Math.max(maxR, n.x + nodeW(n));
+      maxB = Math.max(maxB, moved.has(n.id) ? est(n) : n.y + nodeH(n));
+    }
+    host.w = Math.max(host.w, maxR + GAP * 0.65 - host.x);
+    host.h = Math.max(host.h, maxB + GAP * 0.65 - host.y);
+    const gx = host.x + host.w - oldR;
+    const gy = host.y + host.h - oldB;
+    const shift = (f: GFrame, sx: number, sy: number) => {
+      f.x += sx; f.y += sy;
+      for (const n of p.graph.nodes) if (n.frameId === f.id && n.parent === f.parent) { n.x += sx; n.y += sy; }
+    };
+    for (const f of p.graph.frames) {
+      if (f === host || f.parent !== host.parent || moved.has(f.id)) continue;
+      if (gx > 0 && f.x >= oldR - 1 && f.y < host.y + host.h && f.y + f.h > host.y) shift(f, gx, 0);
+      else if (gy > 0 && f.y >= oldB - 1 && f.x < host.x + host.w && f.x + f.w > host.x) shift(f, 0, gy);
+    }
+    for (const n of p.graph.nodes) {
+      if (n.frameId || n.parent !== host.parent || moved.has(n.id)) continue;
+      if (gx > 0 && n.x >= oldR - 1 && n.y < host.y + host.h && n.y + nodeH(n) > host.y) n.x += gx;
+      else if (gy > 0 && n.y >= oldB - 1 && n.x < host.x + host.w && n.x + nodeW(n) > host.x) n.y += gy;
+    }
+  }
+
+  regroup(sourceId: string) {
+    const g = store.sourceNode(sourceId);
+    if (!g || !g.exploded) return;
+    store.checkpoint();
+    const kids = this.p.graph.nodes.filter((n) => n.kind === 'clip' && n.sourceId === sourceId && n.parent === g.parent);
+    if (kids.length) {
+      const minX = Math.min(...kids.map((n) => n.x));
+      const minY = Math.min(...kids.map((n) => n.y));
+      g.x = minX;
+      g.y = minY;
+      g.frameId = kids[0].frameId ?? g.frameId ?? null;
+      for (const n of kids) { n.parent = g.id; n.x -= minX; n.y -= minY; n.frameId = null; }
+    }
+    g.exploded = false;
+    this.sel = new Set([g.id]);
+    store.commit('graph');
+    this.rebuild(true);
+  }
+
+  // ───────────────────────── images & stills ─────────────────────────
+
+  private stillsOf(sourceId: string): number {
+    return this.p.graph.nodes.filter((n) => n.kind === 'image' && n.sourceId === sourceId).length;
+  }
+
+  /** A source becomes a node group once it has strips or stills. */
+  private hasGroup(sourceId: string): boolean {
+    return store.stripsOf(sourceId).length > 0 || this.stillsOf(sourceId) > 0;
+  }
+
+  /** Add a captured still next to its source's clips (inside the group, or beside them when exploded). */
+  addStill(sourceId: string, path: string, time: number, w: number, hgt: number) {
+    const g = store.sourceNode(sourceId);
+    if (!g) return;
+    const scope = g.exploded ? g.parent : g.id;
+    const sibs = this.p.graph.nodes.filter((n) => n.parent === scope && n.sourceId === sourceId && (n.kind === 'clip' || n.kind === 'image'));
+    const stills = sibs.filter((n) => n.kind === 'image');
+    const aspect = w && hgt ? w / hgt : 16 / 9;
+    let x: number, y: number;
+    if (stills.length) {
+      const last = stills.reduce((a, b) => (b.x + b.w > a.x + a.w ? b : a));
+      x = last.x + last.w + 40;
+      y = last.y;
+    } else if (sibs.length) {
+      x = Math.min(...sibs.map((n) => n.x));
+      y = Math.max(...sibs.map((n) => n.y + n.h + 70 + (store.strip(n.stripId)?.infos.filter((i) => i.html).length ?? 0) * 56)) + 60;
+    } else if (scope === g.id) { x = 0; y = 0; }
+    else { x = g.x; y = g.y + g.h + 120; }
+    store.checkpoint();
+    this.p.graph.nodes.push({
+      id: uid(), kind: 'image', parent: scope, sourceId, path, time, name: store.source(sourceId)?.name,
+      x, y, w: 300, h: 300 / aspect, aspect, frameId: g.exploded ? g.frameId ?? null : null,
+    });
+    store.commit('strips');
+  }
+
+  /** Ctrl+V: drop a clipboard image onto the canvas (saved into the shelf). */
+  async pasteImage(file: File) {
+    const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+    let path: string;
+    try {
+      path = await api.saveAsset(this.p.id, new Uint8Array(await file.arrayBuffer()), ext);
+    } catch (e) { toast(String(e), 'error'); return; }
+    let aspect = 16 / 9;
+    try { const b = await createImageBitmap(file); aspect = b.width / b.height; b.close(); } catch { /* keep default */ }
+    const r = this.el.getBoundingClientRect();
+    const at = this.toWorld(r.left + r.width / 2 - 160, r.top + r.height / 2 - 100);
+    store.checkpoint();
+    const n: GNode = { id: uid(), kind: 'image', parent: this.scope, path, name: 'Pasted image', x: at.x, y: at.y, w: 320, h: 320 / aspect, aspect };
+    n.frameId = this.frameAt(at.x, at.y)?.id ?? null;
+    this.p.graph.nodes.push(n);
+    this.addNV(n);
+    this.sel = new Set([n.id]);
+    this.refreshSel();
+    this.updateChrome();
+    this.drawLinks();
+    store.commit('graph');
+  }
+
+  // ───────────────────────── commands ─────────────────────────
+
+  async deleteSelection() {
+    const p = this.p;
+    if (this.selLink) {
+      store.checkpoint();
+      p.graph.links = p.graph.links.filter((l) => l.id !== this.selLink);
+      this.selLink = null;
+      store.commit('graph');
+      this.drawLinks();
+      return;
+    }
+    if (!this.sel.size) return;
+    const nodes = [...this.sel].map((id) => store.node(id)).filter(Boolean) as GNode[];
+    const frames = [...this.sel].map((id) => this.frame(id)).filter(Boolean) as GFrame[];
+    const sources = nodes.filter((n) => n.kind === 'source');
+    const stripCount = sources.reduce((a, n) => a + store.stripsOf(n.sourceId!).length, 0);
+    if (stripCount) {
+      const ok = await confirmBox(
+        `Delete ${sources.length > 1 ? `${sources.length} videos` : 'this video'}?`,
+        `Its ${stripCount} marker strip${stripCount > 1 ? 's' : ''}, notes and clips are removed too. You can undo with Ctrl+Z.`,
+      );
+      if (!ok) return;
+    }
+    store.checkpoint();
+    const dead = new Set<string>();
+    const deadScopes = new Set<string>();
+    for (const n of nodes) {
+      dead.add(n.id);
+      if (n.kind === 'clip' && n.stripId && !p.graph.dismissed.includes(n.stripId)) p.graph.dismissed.push(n.stripId);
+      if (n.kind === 'source' && n.sourceId) {
+        deadScopes.add(n.id);
+        const sid = n.sourceId;
+        const strips = new Set(p.strips.filter((s) => s.sourceId === sid).map((s) => s.id));
+        p.strips = p.strips.filter((s) => s.sourceId !== sid);
+        for (const id of strips) delete p.clips[id];
+        p.graph.dismissed = p.graph.dismissed.filter((id) => !strips.has(id));
+        for (const c of p.graph.nodes) if ((c.kind === 'clip' && c.stripId && strips.has(c.stripId)) || (c.kind === 'image' && c.sourceId === sid)) dead.add(c.id);
+        delete p.sources[sid];
+      }
+    }
+    // everything living inside a deleted group goes too
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const n of p.graph.nodes) {
+        if (!dead.has(n.id) && n.parent && deadScopes.has(n.parent)) {
+          dead.add(n.id);
+          if (n.kind === 'source') deadScopes.add(n.id);
+          grew = true;
+        }
+      }
+    }
+    const deadFrames = new Set(frames.map((f) => f.id));
+    p.graph.frames = p.graph.frames.filter((f) => !deadFrames.has(f.id) && !(f.parent && deadScopes.has(f.parent)));
+    for (const n of p.graph.nodes) if (n.frameId && deadFrames.has(n.frameId)) n.frameId = null;
+    p.graph.nodes = p.graph.nodes.filter((n) => !dead.has(n.id));
+    this.pruneLinks();
+    this.sel.clear();
+    store.commit('strips');
+    this.rebuild(true);
+  }
+
+  private toggleLoop(ids: string[]) {
+    const nodes = ids.map((id) => store.node(id)).filter((n): n is GNode => !!n && (n.kind === 'source' || n.kind === 'clip'));
+    if (!nodes.length) { this.togglePlayAll(); return; }
+    const on = !nodes.every((n) => n.loop);
+    for (const n of nodes) {
+      n.loop = on;
+      const nv = this.nvs.get(n.id);
+      if (nv) { this.renderNode(nv); this.updatePlay(nv); }
+    }
+    store.touch();
+  }
+
+  private openContext(e: PointerEvent) {
+    const t = e.target as HTMLElement;
+    const nodeEl = t.closest<HTMLElement>('.node');
+    const frameEl = t.closest<HTMLElement>('.frame');
+    const linkG = t.closest('[data-link]');
+    const items: MenuItem[] = [];
+    if (nodeEl) {
+      const n = store.node(nodeEl.dataset.id)!;
+      if (!this.sel.has(n.id)) { this.sel = new Set([n.id]); this.refreshSel(); }
+      if (n.kind === 'source') {
+        const strips = store.stripsOf(n.sourceId!);
+        const hidden = strips.filter((s) => this.p.graph.dismissed.includes(s.id)).length;
+        items.push({ label: 'Edit markers', icon: 'markers', kbd: 'E', act: () => this.onEditMarkers(n.sourceId!) });
+        if (this.hasGroup(n.sourceId!)) {
+          items.push({ label: 'Enter group', icon: 'enter', kbd: 'Enter', act: () => this.enter(n.id) });
+          items.push({ label: 'Explode onto canvas', icon: 'explode', act: () => this.explode(n.id) });
+        }
+        if (hidden) items.push({ label: `Show ${hidden} hidden clip${hidden > 1 ? 's' : ''}`, icon: 'eye', act: () => this.restoreHidden(n.sourceId!) });
+      } else if (n.kind === 'clip') {
+        items.push({ label: 'Edit markers', icon: 'markers', kbd: 'E', act: () => this.onEditMarkers(n.sourceId!, n.stripId) });
+        const g = store.sourceNode(n.sourceId!);
+        if (g?.exploded) items.push({ label: 'Regroup into source', icon: 'regroup', act: () => this.regroup(n.sourceId!) });
+      } else if (n.kind === 'image') {
+        if (n.sourceId) items.push({ label: 'Open source video', icon: 'markers', act: () => this.onEditMarkers(n.sourceId!) });
+      } else {
+        items.push({ label: 'Edit text', icon: 'edit', act: () => this.startEditing(n.id) });
+        items.push({ swatches: true, current: n.color, pick: (c) => { store.checkpoint(); n.color = c; this.renderNode(this.nvs.get(n.id)!); store.commit('graph'); } });
+      }
+      if (n.kind === 'source' || n.kind === 'clip') items.push({ label: n.loop ? 'Stop looping' : 'Keep looping', icon: 'loop', kbd: 'P', act: () => this.toggleLoop([...this.sel]) });
+      if (this.sel.size > 1) items.push({ label: 'Frame selection', icon: 'frame', kbd: 'F', act: () => this.frameSelection() });
+      if (n.frameId) items.push({ label: 'Remove from frame', act: () => { store.checkpoint(); n.frameId = null; store.commit('graph'); } });
+      items.push('-', { label: n.kind === 'clip' ? 'Remove from canvas' : 'Delete', icon: 'trash', kbd: 'Del', danger: true, act: () => this.deleteSelection() });
+    } else if (frameEl) {
+      const f = this.frame(frameEl.dataset.id!)!;
+      this.sel = new Set([f.id]);
+      this.refreshSel();
+      items.push(
+        { label: 'Rename', icon: 'edit', act: () => this.renameFrame(f) },
+        { swatches: true, current: f.color, pick: (c) => { store.checkpoint(); f.color = c; this.styleFrame(frameEl, f); store.commit('graph'); } },
+        '-',
+        { label: 'Delete frame (keep contents)', icon: 'trash', danger: true, act: () => this.deleteSelection() },
+      );
+    } else if (linkG) {
+      const id = linkG.getAttribute('data-link')!;
+      const l = this.p.graph.links.find((x) => x.id === id)!;
+      items.push(
+        { swatches: true, current: l.color, pick: (c) => { store.checkpoint(); l.color = c; store.commit('graph'); this.drawLinks(); } },
+        '-',
+        { label: 'Delete link', icon: 'trash', danger: true, act: () => { this.selLink = id; this.deleteSelection(); } },
+      );
+    } else {
+      const at = this.toWorld(e.clientX, e.clientY);
+      items.push(
+        { label: 'Text note here', icon: 'text', kbd: 'T', act: () => this.addText(at) },
+        { label: 'Add videos…', icon: 'plus', act: () => this.addVideosDialog(at) },
+        { label: 'Scan folder…', icon: 'folder', act: () => this.scanFolderDialog(at) },
+        '-',
+        { label: 'Fit all', icon: 'fit', kbd: 'Home', act: () => this.fit(true) },
+      );
+      if (this.scope) items.push({ label: 'Back to parent', icon: 'back', kbd: 'Esc', act: () => this.enter(store.node(this.scope)?.parent ?? null) });
+    }
+    contextMenu(e.clientX, e.clientY, items);
+  }
+
+  private restoreHidden(sourceId: string) {
+    store.checkpoint();
+    const ids = new Set(store.stripsOf(sourceId).map((s) => s.id));
+    this.p.graph.dismissed = this.p.graph.dismissed.filter((id) => !ids.has(id));
+    this.syncClips();
+    store.commit('graph');
+    this.rebuild(true);
+  }
+
+  private viewCenter() {
+    const r = this.el.getBoundingClientRect();
+    return this.toWorld(r.left + r.width / 2 - 200, r.top + r.height / 2 - 150);
+  }
+
+  async addVideosDialog(at?: { x: number; y: number }) {
+    const r = await openDialog({ multiple: true, filters: [{ name: 'Videos & images', extensions: [...VIDEO_EXT, ...IMAGE_EXT] }] });
+    if (!r) return;
+    this.importAt(Array.isArray(r) ? r : [r], at ?? this.viewCenter());
+  }
+
+  async scanFolderDialog(at?: { x: number; y: number }) {
+    const r = await openDialog({ directory: true });
+    if (!r || Array.isArray(r)) return;
+    this.importAt([r], at ?? this.viewCenter());
+  }
+
+  dropPaths(paths: string[], cx: number, cy: number) {
+    this.importAt(paths, this.toWorld(cx, cy));
+  }
+
+  private async importAt(paths: string[], at: { x: number; y: number }) {
+    const created = await importPaths(paths, at, this.scope);
+    if (!created.length) return;
+    this.rebuild(true);
+    this.sel = new Set(created);
+    this.refreshSel();
+    requestAnimationFrame(() => this.fit(true));
+  }
+
+  /** Keyboard shortcuts. Returns true when handled. */
+  onKey(e: KeyboardEvent): boolean {
+    if (this.editing) {
+      if (e.key === 'Escape') { this.stopEditing(); return true; }
+      return false;
+    }
+    const k = e.key;
+    if (k === ' ' && !e.repeat) { this.spaceDown = true; this.el.classList.add('space'); return true; }
+    if (k === 'Delete' || k === 'Backspace') { this.deleteSelection(); return true; }
+    if (k === 'Escape') {
+      if (this.sel.size || this.selLink) { this.sel.clear(); this.selLink = null; this.refreshSel(); this.drawLinks(); }
+      else if (this.scope) this.enter(store.node(this.scope)?.parent ?? null);
+      return true;
+    }
+    if (k === 'Home' || (k === '!' && e.shiftKey) || k === '.') { this.fit(true); return true; }
+    if (e.ctrlKey && (k === 'a' || k === 'A')) {
+      this.sel = new Set([...this.nvs.keys()]);
+      this.refreshSel();
+      return true;
+    }
+    if (e.ctrlKey || e.altKey || e.metaKey) return false;
+    const one = this.sel.size === 1 ? store.node([...this.sel][0]) : undefined;
+    switch (k.toLowerCase()) {
+      case 'f': this.frameSelection(); return true;
+      case 't': this.addText(); return true;
+      case 'p': this.toggleLoop([...this.sel]); return true;
+      case 'e':
+        if (one?.sourceId) this.onEditMarkers(one.sourceId, one.stripId);
+        return true;
+      case 'enter':
+        if (one?.kind === 'source' && this.hasGroup(one.sourceId!)) this.enter(one.id);
+        else if (one?.kind === 'text') this.startEditing(one.id);
+        return true;
+      case '=': case '+': this.zoomKey(1.25); return true;
+      case '-': this.zoomKey(0.8); return true;
+    }
+    return false;
+  }
+
+  onKeyUp(e: KeyboardEvent) {
+    if (e.key === ' ') { this.spaceDown = false; this.el.classList.remove('space'); }
+  }
+
+  private zoomKey(k: number) {
+    const r = this.el.getBoundingClientRect();
+    this.zoomAt(r.left + r.width / 2, r.top + r.height / 2, this.view.z * k);
+  }
+
+  /** Pan so the node for this source/strip sits in the strip of canvas left visible above the drawer. */
+  revealFor(sourceId: string, stripId: string | undefined, coveredPx: number) {
+    const nv = [...this.nvs.values()].find((v) => (stripId && v.n.stripId === stripId) || (v.n.kind === 'source' && v.n.sourceId === sourceId))
+      ?? [...this.nvs.values()].find((v) => v.n.sourceId === sourceId);
+    if (!nv) return;
+    this.sel = new Set([nv.n.id]);
+    this.refreshSel();
+    const W = this.el.clientWidth;
+    const H = Math.max(120, this.el.clientHeight - coveredPx);
+    const z = clamp(Math.min(this.view.z, (H - 90) / nv.bh, (W * 0.5) / nv.bw), 0.08, 1.2);
+    const target = { x: W / 2 - (nv.n.x + nv.bw / 2) * z, y: (H + 30) / 2 - (nv.n.y + nv.bh / 2) * z, z };
+    const from = { ...this.view };
+    const t0 = performance.now();
+    const step = (t: number) => {
+      const k = Math.min(1, (t - t0) / 260);
+      const e = 1 - Math.pow(1 - k, 3);
+      this.view = { x: from.x + (target.x - from.x) * e, y: from.y + (target.y - from.y) * e, z: from.z + (target.z - from.z) * e };
+      this.applyView();
+      if (k < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+}
