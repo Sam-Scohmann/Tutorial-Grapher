@@ -12,10 +12,14 @@ fn main() {
             store::save_project,
             store::delete_project,
             store::save_asset,
+            store::get_settings,
+            store::set_settings,
             media::scan_paths,
             media::generate_clips,
             media::ffmpeg_info,
             media::extract_still,
+            media::find_subtitles,
+            media::read_subtitle,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tutorial Grapher");

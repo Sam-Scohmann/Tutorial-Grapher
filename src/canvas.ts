@@ -1,5 +1,6 @@
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { api, fileUrl } from './api';
+import { cueAt, cuesNow, subtitles } from './subs';
 import { importPaths } from './importer';
 import { makeEditable, richToolbar } from './richtext';
 import { clipKey, store, stripAspect } from './store';
@@ -17,6 +18,7 @@ interface NV {
   el: HTMLElement;
   video?: HTMLVideoElement;
   notes?: HTMLElement;
+  sub?: HTMLElement;
   body?: HTMLElement;
   bw: number;
   bh: number;
@@ -124,6 +126,8 @@ export class CanvasView {
     this.el.addEventListener('contextmenu', (e) => e.preventDefault());
     this.mini.addEventListener('pointerdown', this.onMini);
     new ResizeObserver(() => this.applyView()).observe(this.el);
+
+    subtitles.onChange((on) => { if (!on) for (const nv of this.nvs.values()) if (nv.sub) nv.sub.textContent = ''; });
 
     store.on((r) => {
       if (!this.active || !store.p) return;
@@ -313,7 +317,8 @@ export class CanvasView {
       const stills = n.sourceId ? this.stillsOf(n.sourceId) : 0;
       const D = src?.duration || Math.max(1, ...strips.map((s) => s.end));
       el.classList.toggle('group', strips.length + stills > 0);
-      const media = h('div', { class: 'media', style: { height: n.h + 'px' } }, nv.video!,
+      nv.sub = h('div', { class: 'node-sub' });
+      const media = h('div', { class: 'media', style: { height: n.h + 'px' } }, nv.video!, nv.sub,
         h('span', { class: 'chip media-chip' }, dur(src?.duration ?? 0)),
         h('div', { class: 'ov' },
           h('button', { class: 'pb', onclick: () => n.sourceId && this.onEditMarkers(n.sourceId) }, icon('markers', 13, 1.7), 'Markers'),
@@ -347,7 +352,7 @@ export class CanvasView {
           h('span', { class: 'nm' }, s?.label || src?.name || 'Clip'),
           s?.crop ? h('span', { class: 'chip' }, 'crop') : null,
           h('span', { class: 'chip' }, dur(s ? s.end - s.start : 0))),
-        h('div', { class: 'media', style: { height: n.h + 'px' } }, nv.video!),
+        h('div', { class: 'media', style: { height: n.h + 'px' } }, nv.video!, (nv.sub = h('div', { class: 'node-sub' }))),
         notes.childElementCount ? notes : null,
       ));
     } else if (n.kind === 'image') {
@@ -438,6 +443,15 @@ export class CanvasView {
 
   private onTime(nv: NV) {
     const v = nv.video!;
+    if (nv.sub) {
+      let text = '';
+      if (subtitles.on) {
+        const src = store.source(nv.n.sourceId);
+        const base = nv.n.kind === 'clip' && !nv.range ? store.strip(nv.n.stripId)?.start ?? 0 : 0;
+        text = cueAt(cuesNow(src), base + v.currentTime);
+      }
+      if (nv.sub.textContent !== text) nv.sub.textContent = text;
+    }
     if (nv.range) {
       const [a, b] = nv.range;
       if (v.currentTime >= b || v.currentTime < a - 0.3) v.currentTime = a;

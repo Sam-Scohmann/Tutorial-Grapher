@@ -11,7 +11,8 @@ import { MarkerEditor } from './editor';
 import { LibraryView } from './library';
 import { onRenderState, renderState, queueRenders } from './render';
 import { store } from './store';
-import { infoBox, promptBox, toast } from './ui';
+import { promptBox, toast } from './ui';
+import { openSettings } from './settings';
 import { h, icon, isTyping } from './util';
 
 const win = getCurrentWindow();
@@ -27,7 +28,7 @@ const titlebar = h('div', { class: 'titlebar', 'data-tauri-drag-region': true },
   h('div', { class: 'grow', 'data-tauri-drag-region': true }),
   renderPill,
   saveDot,
-  h('button', { class: 'ib', title: 'About / ffmpeg', onclick: () => showSettings() }, icon('gear', 16)),
+  h('button', { class: 'ib', title: 'Settings', onclick: () => showSettings() }, icon('gear', 16)),
   h('div', { class: 'wc' },
     h('button', { class: 'wc-btn', onclick: () => win.minimize() }, icon('min', 14, 1.2)),
     h('button', { class: 'wc-btn', onclick: () => win.toggleMaximize() }, icon('max', 14, 1.2)),
@@ -89,6 +90,14 @@ async function openProject(id: string, importPaths?: string[]) {
   try {
     const p = await api.loadProject(id);
     store.open(p);
+    // shelves made before subtitle support: look for sidecar .srt/.vtt once
+    const missing = Object.values(p.sources).filter((s) => s.subs === undefined);
+    if (missing.length) {
+      api.findSubtitles(missing.map((s) => s.path)).then((r) => {
+        missing.forEach((s, i) => { s.subs = r[i] ?? []; });
+        store.touch();
+      }).catch(() => {});
+    }
   } catch (e) {
     toast(`Could not open shelf: ${e}`, 'error');
     return;
@@ -107,15 +116,7 @@ async function openProject(id: string, importPaths?: string[]) {
 
 library.onOpen = (id, paths) => openProject(id, paths);
 
-async function showSettings() {
-  let ff = '';
-  try { ff = await api.ffmpegInfo(); } catch (e) { ff = String(e); }
-  infoBox('Tutorial Grapher', [
-    'Version 0.1.0',
-    ff,
-    'Clips are rendered to H.264 (max 1280 px) in the app data folder.',
-  ]);
-}
+const showSettings = () => openSettings();
 
 // ── render + save status ──
 onRenderState(() => {

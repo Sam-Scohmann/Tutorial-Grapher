@@ -9,6 +9,8 @@ export interface Source {
   width: number;
   height: number;
   chapter: string;
+  /** Sidecar subtitle files (.srt/.vtt); undefined = not looked for yet. */
+  subs?: string[];
 }
 
 /** A rich-text note covering a sub-range of its parent strip (times are absolute, in source seconds). */

@@ -5,6 +5,7 @@ import { clipKey, store } from './store';
 import type { Crop, InfoStrip, Source, Strip } from './types';
 import { PALETTE, clamp, fmt, h, icon, textOf, uid } from './util';
 import { toast } from './ui';
+import { cueAt, cuesNow, subtitles } from './subs';
 
 const LABEL_W = 70;
 const SNAP_PX = 8;
@@ -29,6 +30,8 @@ export class MarkerEditor {
 
   // video zoom (Ctrl+wheel over the video while zoom mode is on)
   private zoomMode = false;
+  private ccBtn!: HTMLButtonElement;
+  private subLine!: HTMLElement;
   private vz = 1;
   private vx = 0;
   private vy = 0;
@@ -89,7 +92,8 @@ export class MarkerEditor {
     );
     this.vbox = h('div', { class: 'vbox' }, this.video, this.cropEl, this.stillEl);
     this.zoomHint = h('div', { class: 'zoom-hint' });
-    this.stage = h('div', { class: 'stage' }, this.vbox, this.stillBar, this.zoomHint);
+    this.subLine = h('div', { class: 'subline' });
+    this.stage = h('div', { class: 'stage' }, this.vbox, this.subLine, this.stillBar, this.zoomHint);
 
     this.playBtn = h('button', { class: 'ib on', title: 'Play / pause (Space)', onclick: () => this.togglePlay() }, icon('play', 14));
     this.muteBtn = h('button', { class: 'ib', title: 'Mute', onclick: () => { this.video.muted = !this.video.muted; this.syncMute(); } }, icon('speaker', 15));
@@ -106,6 +110,7 @@ export class MarkerEditor {
       kb('C', 'Crop', () => this.toggleCrop(), 'crop-btn'),
       kb('N', 'Add note', () => this.addInfo()),
       kb('S', 'Still', () => this.toggleStill(), 'still-btn'),
+      (this.ccBtn = h('button', { class: 'btn sm cc-btn', title: 'Subtitles on / off', onclick: () => subtitles.set(!subtitles.on) }, 'CC')),
       (this.zoomBtn = h('button', { class: 'btn sm zoom-btn', title: 'Zoom the video: Ctrl+wheel over it, drag to pan (Z)', onclick: () => this.setZoomMode(!this.zoomMode) }, icon('search', 13, 1.7), 'Zoom')),
       this.speedSel,
     );
@@ -160,6 +165,8 @@ export class MarkerEditor {
     this.cropEl.addEventListener('pointerdown', (e) => this.onCropDown(e));
     this.stillEl.addEventListener('pointerdown', (e) => this.onCropDown(e, true));
 
+    subtitles.onChange(() => { if (this.isOpen) this.syncCC(); });
+
     store.on((r) => {
       if (!this.isOpen) return;
       if (r === 'reset') {
@@ -187,6 +194,7 @@ export class MarkerEditor {
       this.setVideoZoom(1);
       this.fitted = false;
       this.video.src = fileUrl(src.path);
+      cuesNow(src);
     }
     this.head.replaceChildren(
       h('span', { class: 'dot', style: { background: '#4d9fff' } }),
@@ -216,7 +224,16 @@ export class MarkerEditor {
     this.onClose();
   }
 
+  private syncCC() {
+    const has = !!this.src?.subs?.length;
+    this.ccBtn.disabled = !has;
+    this.ccBtn.classList.toggle('active', has && subtitles.on);
+    this.ccBtn.title = has ? (subtitles.on ? 'Subtitles on — click to hide' : 'Subtitles off — click to show') : 'No subtitle file found next to this video';
+    if (!subtitles.on || !has) { this.subLine.textContent = ''; this.subLine.style.display = 'none'; }
+  }
+
   private refreshAll() {
+    this.syncCC();
     this.layoutStage();
     this.renderTimeline();
     this.renderInspector();
@@ -319,6 +336,9 @@ export class MarkerEditor {
     }
     this.playhead.style.transform = `translateX(${(t - this.t0) * this.pps}px)`;
     this.playhead.style.display = x < -2 || x > W + 2 ? 'none' : '';
+    let line = '';
+    if (subtitles.on && this.src?.subs?.length) line = cueAt(cuesNow(this.src), t);
+    if (this.subLine.textContent !== line) { this.subLine.textContent = line; this.subLine.style.display = line ? 'block' : 'none'; }
     this.timeLabel.replaceChildren(fmt(t, true), h('span', { class: 'dim' }, ' / ' + fmt(this.D, true)));
   }
 

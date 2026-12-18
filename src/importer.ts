@@ -53,7 +53,7 @@ export async function importPaths(paths: string[], at: { x: number; y: number },
     for (const v of ch.videos) {
       const id = hash(v.path.toLowerCase());
       if (store.sourceNode(id)) { skipped++; continue; }
-      const src: Source = { id, path: v.path, name: v.name, duration: v.duration, width: v.width, height: v.height, chapter: ch.name };
+      const src: Source = { id, path: v.path, name: v.name, duration: v.duration, width: v.width, height: v.height, chapter: ch.name, subs: v.subs ?? [] };
       fresh.push({ src, aspect: aspectOf(v), foot: FOOT });
     }
     for (const im of ch.images ?? []) {

@@ -17,7 +17,7 @@ export function toast(msg: string, kind: 'info' | 'error' | 'ok' = 'info', ms = 
 }
 
 // ── modal dialogs ──
-function modal(build: (close: (v: unknown) => void) => HTMLElement): Promise<unknown> {
+export function modal(build: (close: (v: unknown) => void) => HTMLElement): Promise<unknown> {
   return new Promise((resolve) => {
     const back = h('div', { class: 'modal-back' });
     const close = (v: unknown) => {

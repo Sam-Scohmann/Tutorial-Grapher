@@ -58,6 +58,8 @@ pub struct Probe {
     pub duration: f64,
     pub width: u32,
     pub height: u32,
+    /// Sidecar subtitle files (videos only).
+    pub subs: Vec<String>,
 }
 
 /// Parse `ffmpeg -i` banner output for duration and display dimensions.
@@ -235,7 +237,12 @@ pub async fn scan_paths(app: AppHandle, paths: Vec<String>) -> Result<Vec<Scanne
                 });
             }
         });
-        let mut it = results.into_iter().map(|m| m.into_inner().unwrap());
+        let mut it = results.into_iter().map(|m| m.into_inner().unwrap()).map(|mut p| {
+            if is_video(Path::new(&p.path)) {
+                p.subs = subs_for(Path::new(&p.path));
+            }
+            p
+        });
         Ok(groups
             .into_iter()
             .map(|(name, files, images)| ScannedChapter {
@@ -346,7 +353,7 @@ fn render(job: &ClipJob, out: &Path) -> Result<(), String> {
 /// Progress is reported through `clip-progress` events.
 #[tauri::command]
 pub fn generate_clips(app: AppHandle, project_id: String, jobs: Vec<ClipJob>) -> Result<(), String> {
-    let dir = crate::store::project_dir(&app, &project_id)?.join("clips");
+    let dir = crate::store::render_root(&app, &project_id)?.join("clips");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let spawn = {
         let mut q = queue().lock().unwrap();
@@ -406,6 +413,63 @@ pub fn generate_clips(app: AppHandle, project_id: String, jobs: Vec<ClipJob>) ->
     Ok(())
 }
 
+// ───────────────────────────── subtitles ─────────────────────────────
+
+const SUB_EXT: &[&str] = &["srt", "vtt"];
+
+/// Subtitle files next to a video: same stem, optionally with a language tag ("Lesson 1.en.srt").
+fn subs_for(video: &Path) -> Vec<String> {
+    let (Some(dir), Some(stem)) = (video.parent(), video.file_stem()) else { return Vec::new() };
+    let stem = stem.to_string_lossy().to_lowercase();
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| has_ext(p, SUB_EXT))
+        .filter(|p| {
+            let s = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            s == stem || s.starts_with(&format!("{stem}."))
+        })
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    // exact match first, then English, then the rest
+    out.sort_by_key(|p| {
+        let s = Path::new(p).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        (s != stem, !(s.ends_with(".en") || s.ends_with(".eng") || s.contains("english")), p.clone())
+    });
+    out
+}
+
+/// Find sidecar subtitles for already-imported videos (older shelves).
+#[tauri::command]
+pub async fn find_subtitles(paths: Vec<String>) -> Vec<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || paths.iter().map(|p| subs_for(Path::new(p))).collect())
+        .await
+        .unwrap_or_default()
+}
+
+/// Read a subtitle file as text (UTF-8, or UTF-16 with BOM).
+#[tauri::command]
+pub async fn read_subtitle(path: String) -> Result<String, String> {
+    if !has_ext(Path::new(&path), SUB_EXT) {
+        return Err("not a subtitle file".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let utf16 = |le: bool| {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    Ok(match bytes.as_slice() {
+        [0xFF, 0xFE, ..] => utf16(true),
+        [0xFE, 0xFF, ..] => utf16(false),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
 // ───────────────────────────── stills ─────────────────────────────
 
 #[derive(Serialize)]
@@ -426,7 +490,7 @@ pub async fn extract_still(
     src_w: u32,
     src_h: u32,
 ) -> Result<Still, String> {
-    let dir = crate::store::project_dir(&app, &project_id)?.join("stills");
+    let dir = crate::store::render_root(&app, &project_id)?.join("stills");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         use std::hash::{Hash, Hasher};

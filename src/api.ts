@@ -1,7 +1,7 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import type { Crop, Project, ProjectSummary } from './types';
 
-export interface Probe { path: string; name: string; duration: number; width: number; height: number }
+export interface Probe { path: string; name: string; duration: number; width: number; height: number; subs?: string[] }
 export interface ScannedChapter { name: string; videos: Probe[]; images: Probe[] }
 export interface ClipJob {
   stripId: string;
@@ -31,6 +31,10 @@ export const api = {
   scanPaths: (paths: string[]) => invoke<ScannedChapter[]>('scan_paths', { paths }),
   generateClips: (projectId: string, jobs: ClipJob[]) => invoke<void>('generate_clips', { projectId, jobs }),
   ffmpegInfo: () => invoke<string>('ffmpeg_info'),
+  getSettings: () => invoke<{ renderDir: string | null; defaultRenderDir: string }>('get_settings'),
+  setSettings: (renderDir: string | null) => invoke<void>('set_settings', { renderDir }),
+  findSubtitles: (paths: string[]) => invoke<string[][]>('find_subtitles', { paths }),
+  readSubtitle: (path: string) => invoke<string>('read_subtitle', { path }),
   extractStill: (projectId: string, src: string, time: number, crop: Crop | null, srcW: number, srcH: number) =>
     invoke<{ path: string; width: number; height: number }>('extract_still', { projectId, src, time, crop, srcW, srcH }),
   saveAsset: (projectId: string, bytes: Uint8Array, ext: string) =>

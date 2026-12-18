@@ -73,6 +73,12 @@ pub fn save_project(app: AppHandle, id: String, data: Value) -> Result<(), Strin
 
 #[tauri::command]
 pub fn delete_project(app: AppHandle, id: String) -> Result<(), String> {
+    // renders kept in a custom location go too
+    if let Ok(r) = render_root(&app, &id) {
+        if r.exists() && r != project_dir(&app, &id)? {
+            let _ = fs::remove_dir_all(r);
+        }
+    }
     let dir = project_dir(&app, &id)?;
     if dir.exists() {
         fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
@@ -104,4 +110,56 @@ pub fn save_asset(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<St
         fs::write(&path, bytes).map_err(|e| e.to_string())?;
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+// ───────────────────────────── settings ─────────────────────────────
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    /// Folder for rendered clips and stills; None = inside each shelf's app-data folder.
+    #[serde(default)]
+    pub render_dir: Option<String>,
+}
+
+fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("settings.json"))
+}
+
+pub fn load_settings(app: &AppHandle) -> Settings {
+    settings_file(app)
+        .ok()
+        .and_then(|f| fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Where a shelf's renders (clips, stills) go.
+pub fn render_root(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    let default = project_dir(app, id)?;
+    Ok(match load_settings(app).render_dir {
+        Some(d) if !d.trim().is_empty() => PathBuf::from(d).join(id),
+        _ => default,
+    })
+}
+
+#[tauri::command]
+pub fn get_settings(app: AppHandle) -> Result<Value, String> {
+    let s = load_settings(&app);
+    let default_dir = data_dir(&app)?.join("projects");
+    Ok(json!({ "renderDir": s.render_dir, "defaultRenderDir": default_dir.to_string_lossy() }))
+}
+
+#[tauri::command]
+pub fn set_settings(app: AppHandle, render_dir: Option<String>) -> Result<(), String> {
+    let render_dir = render_dir.filter(|d| !d.trim().is_empty());
+    if let Some(d) = &render_dir {
+        let p = PathBuf::from(d);
+        fs::create_dir_all(&p).map_err(|e| format!("cannot use {d}: {e}"))?;
+        let probe = p.join(".tg-write-test");
+        fs::write(&probe, b"ok").map_err(|e| format!("folder is not writable: {e}"))?;
+        let _ = fs::remove_file(probe);
+    }
+    let s = Settings { render_dir };
+    fs::write(settings_file(&app)?, serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
