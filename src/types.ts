@@ -94,6 +94,35 @@ export interface DocRef {
   cfi?: string;
 }
 
+export type AnnoTool = 'pen' | 'brush' | 'marker' | 'shape';
+
+/** A vector annotation stroke, drawn on top of everything. */
+export interface Anno {
+  id: string;
+  /** Canvas scope it was drawn in (ignored while anchored: it follows its node). */
+  scope: string | null;
+  /** 0..2 */
+  layer: number;
+  tool: AnnoTool;
+  /** Flat [x, y, pressure, …]. World coords, or local to the anchor node when anchored. */
+  pts: number[];
+  color: string;
+  /** Line width in world units. */
+  size: number;
+  opacity: number;
+  /** Fill shapes */
+  fill?: string;
+  fillOpacity?: number;
+  outline?: boolean;
+  /** Brush: width follows pressure / speed. */
+  pressure?: boolean;
+  /** Node this stroke sticks to; points are relative to its top-left, scaled by its width / aw. */
+  anchor?: string | null;
+  aw?: number;
+}
+
+export interface AnnoLayer { name: string; visible: boolean; locked: boolean; opacity: number }
+
 export interface GLink { id: string; from: string; to: string; color?: string }
 
 export interface GFrame {
@@ -129,6 +158,8 @@ export interface Project {
     views: Record<string, View>;
     /** Strip ids whose clip node the user removed from the canvas. */
     dismissed: string[];
+    annos?: Anno[];
+    annoLayers?: AnnoLayer[];
   };
 }
 

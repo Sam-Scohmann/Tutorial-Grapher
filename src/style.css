@@ -498,3 +498,70 @@ body.drag-over .canvas::after { content: 'Drop to add to the canvas'; position: 
 .lib-group.drop-target > .group-head .group-name { color: #7db6ff; }
 .shelf-cover { height: 170px; position: relative; overflow: hidden; background: radial-gradient(circle at 50% 120%, #2a2a30, #121214 70%); }
 .shelf-cover img { position: absolute; bottom: 14px; width: 92px; height: 128px; object-fit: cover; border-radius: 3px 6px 6px 3px; box-shadow: 0 6px 16px #00000099; }
+
+/* ── annotations ── */
+.annos { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.canvas.annotating { box-shadow: inset 0 0 0 1px #feca5740; }
+.canvas.annotating, .canvas.annotating .node, .canvas.annotating .frame { cursor: crosshair; }
+.canvas.annotating .port, .canvas.annotating .node .rs, .canvas.annotating .ov { display: none; }
+.canvas.annotating .cv-hint { display: none; }
+.cv-toolbar .anno-btn.on { background: #feca57; color: #0a0a0b; border-color: #feca57; font-weight: 700; }
+.anno-rail, .anno-bar, .anno-layers, .anno-hint, .anno-inspector { display: none; }
+.canvas.annotating .anno-rail, .canvas.annotating .anno-hint { display: flex; }
+.anno-rail { position: absolute; left: 16px; top: 50%; transform: translateY(-50%); z-index: 11; flex-direction: column; gap: 4px; padding: 6px; background: #141416ee; border: 1px solid var(--ln2); border-radius: 14px; box-shadow: 0 10px 30px #00000080; }
+.anno-tool { width: 40px; height: 40px; border-radius: 10px; display: flex; align-items: center; justify-content: center; color: #b4b4bc; position: relative; }
+.anno-tool:hover { background: var(--p4); color: var(--tx); }
+.anno-tool.on { background: var(--tx); color: var(--bg); }
+.anno-tool .k { position: absolute; right: 3px; bottom: 2px; font-family: var(--mono); font-size: 8px; opacity: .55; }
+.anno-rail-sep { height: 1px; background: var(--ln2); margin: 2px 4px; }
+.anno-bar { position: absolute; top: 66px; left: 50%; transform: translateX(-50%); z-index: 11; align-items: center; gap: 12px; padding: 8px 14px; background: #141416ee; border: 1px solid var(--ln2); border-radius: 12px; box-shadow: 0 10px 30px #00000080; white-space: nowrap; }
+.canvas.annotating .anno-bar:not([style*="none"]) { display: flex; }
+.anno-k { color: var(--dim); font-size: 11px; }
+.anno-swatches { display: flex; gap: 5px; align-items: center; }
+.sw.round { width: 20px; height: 20px; border-radius: 50%; }
+.sw.round.on { box-shadow: 0 0 0 2px var(--p2), 0 0 0 3.5px var(--tx); }
+.sw.rainbow { position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; color: #0a0a0b; font-weight: 700; font-size: 12px; cursor: pointer; background: conic-gradient(#ff5c5c, #feca57, #3ddc84, #4d9fff, #a66cff, #ff5c5c); }
+.anno-custom { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.anno-slider { display: flex; align-items: center; gap: 8px; }
+.anno-range { width: 96px; accent-color: #ececef; height: 4px; cursor: pointer; }
+.anno-val { min-width: 42px; text-align: center; }
+.anno-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.anno-toggle { display: flex; align-items: center; gap: 6px; color: var(--tx2); font-size: 11px; cursor: pointer; }
+.anno-toggle input { accent-color: #ececef; }
+.shape-pair { position: relative; width: 38px; height: 32px; flex: none; }
+.shape-sq { position: absolute; width: 22px; height: 22px; border-radius: 6px; }
+.shape-sq.fill { left: 0; top: 0; border: 2px solid var(--ln4); }
+.shape-sq.line { left: 14px; top: 9px; border: 5px solid; background: var(--p2); }
+.shape-sq.on { outline: 2px solid var(--tx); outline-offset: 1px; z-index: 1; }
+.anno-layers { position: absolute; right: 16px; bottom: 146px; z-index: 11; width: 250px; flex-direction: column; padding: 8px; background: #141416ee; border: 1px solid var(--ln2); border-radius: 12px; box-shadow: 0 10px 30px #00000080; }
+.canvas.annotating .anno-layers:not([style*="none"]) { display: flex; }
+.anno-layers-head { display: flex; align-items: center; padding: 4px 6px 8px; }
+.anno-layer { display: flex; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
+.anno-layer:hover { background: var(--p3); }
+.anno-layer.on { background: var(--p4); box-shadow: inset 2px 0 0 var(--tx); }
+.anno-layer.hidden .layer-name { color: var(--dim2); }
+.layer-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.anno-layer.on .layer-name { font-weight: 600; }
+.layer-eye, .layer-lock { display: flex; color: #b4b4bc; }
+.layer-lock { color: var(--dim2); }
+.layer-lock.on { color: #feca57; }
+.anno-layer-op { display: flex; align-items: center; gap: 8px; padding: 6px 8px 2px; }
+.anno-layer-op .anno-range { width: 110px; }
+.anno-inspector { position: absolute; z-index: 12; align-items: center; gap: 9px; padding: 7px 10px; background: #18181b; border: 1px solid #33333a; border-radius: 12px; box-shadow: 0 16px 40px #000000cc; white-space: nowrap; }
+.canvas.annotating .anno-inspector:not([style*="none"]) { display: flex; }
+.anno-inspector .anno-range { width: 70px; }
+.anno-select { height: 26px; border-radius: 6px; background: var(--p4); border: 1px solid var(--ln3); padding: 0 6px; font-size: 11px; outline: none; color: var(--tx); }
+.anno-hint { position: absolute; left: 16px; bottom: 14px; gap: 14px; font-size: 11px; color: var(--dim); align-items: center; pointer-events: none; z-index: 1; }
+.anno-hint-on { display: flex; align-items: center; gap: 6px; color: #feca57; }
+.anno-hint-on .dot { width: 6px; height: 6px; background: #feca57; }
+.anno-hint.flash .anno-hint-on { animation: flash .6s 2; }
+@keyframes flash { 50% { color: #ff5c5c; } }
+.anno-selbox { fill: none; stroke: var(--sel); stroke-width: 1.2; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+.anno-handle { fill: #fff; stroke: var(--sel); stroke-width: 1.5; vector-effect: non-scaling-stroke; pointer-events: all; cursor: pointer; }
+.annos .anno-handle[data-h="nw"], .annos .anno-handle[data-h="se"] { cursor: nwse-resize; }
+.annos .anno-handle[data-h="ne"], .annos .anno-handle[data-h="sw"] { cursor: nesw-resize; }
+.annos .anno-handle[data-h="n"], .annos .anno-handle[data-h="s"] { cursor: ns-resize; }
+.annos .anno-handle[data-h="e"], .annos .anno-handle[data-h="w"] { cursor: ew-resize; }
+.annos .anno-handle.rot { cursor: grab; }
+.anno-closer { fill: none; stroke: var(--tx2); stroke-width: 1.5; stroke-dasharray: 5 5; vector-effect: non-scaling-stroke; opacity: .7; }
+.anno-marquee { fill: #4d9fff14; stroke: var(--sel); stroke-width: 1; vector-effect: non-scaling-stroke; }

@@ -3,6 +3,7 @@ import { api, fileUrl } from './api';
 import { cueAt, cuesNow, subtitles } from './subs';
 import { canEscalate, ensureProxy, onProxyProgress, playPath } from './playback';
 import { ensureCover } from './reader/covers';
+import { Annotator } from './annotate';
 import { importPaths } from './importer';
 import { makeEditable, richToolbar } from './richtext';
 import { clipKey, store, stripAspect } from './store';
@@ -54,6 +55,8 @@ export class CanvasView {
   private zoomLabel: HTMLElement;
   private playBtn: HTMLElement;
   private readerBtn!: HTMLElement;
+  private annoBtn!: HTMLElement;
+  anno!: Annotator;
   private mini: HTMLCanvasElement;
   private empty: HTMLElement;
 
@@ -86,6 +89,7 @@ export class CanvasView {
       h('button', { class: 'btn pri sm', onclick: () => this.addVideosDialog() }, icon('plus', 14, 1.8), 'Add media'),
       h('button', { class: 'btn ghost sm', onclick: () => this.scanFolderDialog() }, icon('folder', 15), 'Scan folder'),
       h('span', { class: 'sep' }),
+      (this.annoBtn = h('button', { class: 'btn ghost sm anno-btn', title: 'Draw annotations on top of the canvas (A)', onclick: () => this.toggleAnnotate() }, icon('pencil', 15), 'Annotate')),
       (this.readerBtn = h('button', { class: 'btn ghost sm reader-btn', title: 'PDF / EPUB / CBZ reader with screenshot tool (R)', onclick: () => this.onToggleReader() }, icon('book', 15), 'Reader')),
       h('button', { class: 'ib', title: 'Text note (T · or double-click the canvas)', onclick: () => this.addText() }, icon('text', 15)),
       h('button', { class: 'ib', title: 'Frame selection (F)', onclick: () => this.frameSelection() }, icon('frame', 15)),
@@ -129,6 +133,24 @@ export class CanvasView {
         }
       }
       if (any) { this.drawLinks(); this.drawMini(); }
+    });
+
+    this.anno = new Annotator({
+      el: this.el,
+      world: this.world,
+      view: () => this.view,
+      scope: () => this.scope,
+      toWorld: (cx, cy) => this.toWorld(cx, cy),
+      nodeAt: (x, y) => {
+        const all = [...this.nvs.values()];
+        for (let i = all.length - 1; i >= 0; i--) {
+          const nv = all[i];
+          if (x >= nv.n.x && x <= nv.n.x + nv.bw && y >= nv.n.y && y <= nv.n.y + nv.bh) return nv.n;
+        }
+        return null;
+      },
+      node: (id) => this.nvs.get(id)?.n ?? null,
+      onMode: (on) => this.annoBtn?.classList.toggle('on', on),
     });
 
     this.el.addEventListener('pointerdown', this.onDown);
@@ -223,6 +245,9 @@ export class CanvasView {
     this.applyView();
     this.drawLinks();
     this.refreshSel();
+    this.anno.render();
+    // node sizes settle after layout; re-place pinned strokes then
+    requestAnimationFrame(() => this.anno.updateAnchors());
   }
 
   private updateChrome() {
@@ -683,6 +708,7 @@ export class CanvasView {
     this.cull();
     this.drawMini();
     this.positionEditBar();
+    this.anno?.onView();
   };
 
   private cull = rafThrottle(() => {
@@ -870,6 +896,7 @@ export class CanvasView {
       return;
     }
     if (e.button !== 0) return;
+    if (this.anno.active) { this.anno.onDown(e); return; }
     if (t.closest('.ov button')) return;
 
     const nodeEl = t.closest<HTMLElement>('.node');
@@ -945,6 +972,7 @@ export class CanvasView {
         if (el !== target) { target?.classList.remove('drop'); el?.classList.add('drop'); target = el; }
       }
       this.drawLinks();
+      this.anno.updateAnchors();
     }, (_ev, moved) => {
       target?.classList.remove('drop');
       this.el.classList.remove('dragging');
@@ -976,6 +1004,7 @@ export class CanvasView {
         if (m) m.style.height = nv.n.h + 'px';
       }
       this.place(nv);
+      this.anno.updateAnchors();
     }, (_ev, moved) => { if (moved) store.commit('graph'); });
   }
 
@@ -1285,6 +1314,13 @@ export class CanvasView {
   }
 
   /** Add a captured still next to its source's clips (inside the group, or beside them when exploded). */
+  /** Enter / leave annotation mode. */
+  toggleAnnotate(on = !this.anno.active) {
+    this.stopEditing();
+    this.anno.setActive(on);
+    if (on) { this.sel.clear(); this.selLink = null; this.refreshSel(); this.drawLinks(); }
+  }
+
   /** Reference used to open a document from this shelf in the reader. */
   refFor(d: Doc): DocRef {
     const p = this.p;
@@ -1430,6 +1466,7 @@ export class CanvasView {
     const deadFrames = new Set(frames.map((f) => f.id));
     p.graph.frames = p.graph.frames.filter((f) => !deadFrames.has(f.id) && !(f.parent && deadScopes.has(f.parent)));
     for (const n of p.graph.nodes) if (n.frameId && deadFrames.has(n.frameId)) n.frameId = null;
+    this.anno.detach(dead);
     p.graph.nodes = p.graph.nodes.filter((n) => !dead.has(n.id));
     this.pruneLinks();
     this.sel.clear();
@@ -1564,6 +1601,8 @@ export class CanvasView {
     }
     const k = e.key;
     if (k === ' ' && !e.repeat) { this.spaceDown = true; this.el.classList.add('space'); return true; }
+    if (this.anno.active && this.anno.onKey(e)) return true;
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && k.toLowerCase() === 'a') { this.toggleAnnotate(); return true; }
     if (k === 'Delete' || k === 'Backspace') { this.deleteSelection(); return true; }
     if (k === 'Escape') {
       if (this.sel.size || this.selLink) { this.sel.clear(); this.selLink = null; this.refreshSel(); this.drawLinks(); }
