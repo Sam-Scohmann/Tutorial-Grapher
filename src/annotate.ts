@@ -452,6 +452,8 @@ export class Annotator {
   /** Pointer down on the canvas while annotating (left button, not panning). */
   onDown(e: PointerEvent) {
     e.preventDefault();
+    // the eraser end of a pen erases whatever tool is selected
+    if (e.button === 5 || (e.buttons & 32)) return this.eraseDrag(e);
     if (this.tool === 'select') return this.selectDown(e);
     if (this.tool === 'eraser') return this.eraseDrag(e);
     if (this.layers[this.layer].locked) { this.flashHint(); return; }
@@ -572,10 +574,12 @@ export class Annotator {
     const up = () => {
       el.removeEventListener('pointermove', erase);
       el.removeEventListener('pointerup', up);
+      el.removeEventListener('pointercancel', up);
       if (cp) { store.commit('annos'); this.renderLayersPanel(); this.drawSelection(); }
     };
     el.addEventListener('pointermove', erase);
     el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
   }
 
   // ───────────────────────── selection ─────────────────────────

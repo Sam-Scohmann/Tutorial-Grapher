@@ -895,8 +895,8 @@ export class CanvasView {
       }, e.button === 2 ? 10 : 3);
       return;
     }
+    if (this.anno.active && (e.button === 0 || e.button === 5)) { this.anno.onDown(e); return; }
     if (e.button !== 0) return;
-    if (this.anno.active) { this.anno.onDown(e); return; }
     if (t.closest('.ov button')) return;
 
     const nodeEl = t.closest<HTMLElement>('.node');

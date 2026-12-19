@@ -565,3 +565,6 @@ body.drag-over .canvas::after { content: 'Drop to add to the canvas'; position: 
 .annos .anno-handle.rot { cursor: grab; }
 .anno-closer { fill: none; stroke: var(--tx2); stroke-width: 1.5; stroke-dasharray: 5 5; vector-effect: non-scaling-stroke; opacity: .7; }
 .anno-marquee { fill: #4d9fff14; stroke: var(--sel); stroke-width: 1; vector-effect: non-scaling-stroke; }
+
+/* ── pen / touch: never let the browser turn a drag into a pan gesture (it cancels the pointer) ── */
+.canvas, .snip-overlay, .reader .rd-title, .rd-resize, .drawer .trk, .drawer .ruler, .drawer .overview, .drawer .vbox, .drawer .crop, .dr-grip, .minimap, .shelf, .group-grip { touch-action: none; }
