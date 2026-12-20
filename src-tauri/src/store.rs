@@ -65,6 +65,7 @@ pub fn list_projects(app: AppHandle) -> Result<Vec<Value>, String> {
             "kind": if docs_kind { "docs" } else { "video" },
             "docs": count("docs"),
             "thumbsStale": thumbs_stale,
+            "theme": p["theme"],
         }));
     }
     out.sort_by(|a, b| b["modified"].as_u64().cmp(&a["modified"].as_u64()));

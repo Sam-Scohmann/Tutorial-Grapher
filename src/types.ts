@@ -140,6 +140,9 @@ export interface GFrame {
 
 export interface View { x: number; y: number; z: number }
 
+/** A shelf's canvas colours; absent = Graphite. */
+export interface ShelfTheme { bg: string; grid: string; gridAlpha: number; accent: string }
+
 export interface ClipRef { key: string; path: string }
 
 export interface Project {
@@ -149,6 +152,7 @@ export interface Project {
   created: number;
   /** "docs" = a document shelf (books, PDFs, comics); default is a video shelf. */
   kind?: "video" | "docs";
+  theme?: ShelfTheme;
   sources: Record<string, Source>;
   docs?: Record<string, Doc>;
   strips: Strip[];
@@ -178,4 +182,5 @@ export interface ProjectSummary {
   docs?: number;
   /** Video shelves: the shelf's videos changed since `previews` (cached stills) were made. */
   thumbsStale?: boolean;
+  theme?: ShelfTheme;
 }

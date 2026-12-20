@@ -2,6 +2,7 @@ import { clampPanels, floatPanel } from './panels';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { api, fileUrl } from './api';
 import { exportNodes, type ImageOverlay } from './export';
+import { applyTheme, GRAPHITE } from './theme';
 import { cueAt, cuesNow, subtitles } from './subs';
 import { canEscalate, ensureProxy, onProxyProgress, playPath } from './playback';
 import { ensureCover } from './reader/covers';
@@ -213,6 +214,7 @@ export class CanvasView {
 
   show() {
     this.active = true;
+    applyTheme(this.el, this.p.theme);
     this.syncClips();
     this.rebuild(false);
     this.el.focus({ preventScroll: true });
@@ -661,7 +663,8 @@ export class CanvasView {
 
   private drawLinks = rafThrottle(() => {
     if (!store.p) return;
-    const colors = new Set<string>(['#8a8a93', '#4d9fff']);
+    const accent = this.accent();
+    const colors = new Set<string>(['#8a8a93', accent]);
     const parts: string[] = [];
     for (const l of this.p.graph.links) {
       const a = this.nvs.get(l.from);
@@ -669,7 +672,7 @@ export class CanvasView {
       if (!a || !b) continue;
       const d = this.linkPath(a, b);
       const sel = this.selLink === l.id;
-      const c = sel ? '#4d9fff' : l.color ?? '#8a8a93';
+      const c = sel ? accent : l.color ?? '#8a8a93';
       colors.add(c);
       parts.push(`<g data-link="${l.id}"><path class="link-hit" d="${d}"/><path class="link${sel ? ' sel' : ''}" d="${d}" stroke="${c}" marker-end="url(#ar-${c.slice(1)})"/></g>`);
     }
@@ -1048,8 +1051,9 @@ export class CanvasView {
     const a = this.nvs.get(from)!;
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     path.classList.add('link', 'temp');
-    path.setAttribute('stroke', '#4d9fff');
-    path.setAttribute('marker-end', 'url(#ar-4d9fff)');
+    const accent = this.accent();
+    path.setAttribute('stroke', accent);
+    path.setAttribute('marker-end', `url(#ar-${accent.slice(1)})`);
     this.tempLink = path;
     this.svg.append(path);
     const right = (e.target as HTMLElement).classList.contains('r');
@@ -1339,6 +1343,16 @@ export class CanvasView {
   refFor(d: Doc): DocRef {
     const p = this.p;
     return { path: d.path, name: d.name, format: d.format, docId: d.id, shelfId: p.id, shelfName: p.name, page: d.progress?.page, cfi: d.progress?.cfi };
+  }
+
+  /** Selection / link accent of this shelf's theme. */
+  private accent(): string { return store.p?.theme?.accent ?? GRAPHITE.accent; }
+
+  /** Shelf theme changed (live while picking). */
+  themeChanged() {
+    applyTheme(this.el, this.p.theme);
+    this.drawLinks();
+    this.drawMini();
   }
 
   /** Reflect the reader's open/closed state on the toolbar button. */

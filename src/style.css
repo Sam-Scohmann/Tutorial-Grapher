@@ -113,7 +113,7 @@ input, select { font: inherit; color: inherit; }
 .ok-dot.bad { background: var(--bad); }
 
 /* ── canvas ── */
-.canvas { position: absolute; inset: 0; overflow: hidden; outline: none; background-color: var(--cv); background-image: radial-gradient(#ffffff16 1px, transparent 1.3px); cursor: default; }
+.canvas { position: absolute; inset: 0; overflow: hidden; outline: none; background-color: var(--cv); background-image: radial-gradient(var(--grid, #ffffff16) 1px, transparent 1.3px); cursor: default; }
 .canvas.space, .canvas.space * { cursor: grab !important; }
 .canvas.panning, .canvas.panning * { cursor: grabbing !important; }
 .world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
@@ -123,7 +123,7 @@ input, select { font: inherit; color: inherit; }
 .links .link.sel { stroke-width: 2.4; }
 .links .link.temp { stroke-dasharray: 5 5; }
 .links .link-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
-.marquee { position: absolute; display: none; border: 1px solid var(--sel); background: #4d9fff14; pointer-events: none; z-index: 5; }
+.marquee { position: absolute; display: none; border: 1px solid var(--sel); background: color-mix(in srgb, var(--sel) 8%, transparent); pointer-events: none; z-index: 5; }
 
 .frame { position: absolute; border-radius: 14px; border: 1px solid color-mix(in srgb, var(--c) 35%, transparent); background: color-mix(in srgb, var(--c) 6%, transparent); }
 .frame.sel { border-color: var(--c); box-shadow: 0 0 0 1px var(--c); }
@@ -133,7 +133,7 @@ input, select { font: inherit; color: inherit; }
 .frame > .rs { position: absolute; right: -6px; bottom: -6px; width: 14px; height: 14px; cursor: nwse-resize; }
 
 .node { position: absolute; border-radius: 10px; }
-.node .card { position: relative; background: var(--p2); border: 1px solid var(--ln2); border-radius: 10px; overflow: hidden; transition: border-color .12s; }
+.node .card { position: relative; background: var(--card, var(--p2)); border: 1px solid var(--card-ln, var(--ln2)); border-radius: 10px; overflow: hidden; transition: border-color .12s; }
 .node:hover .card { border-color: var(--ln4); }
 .node.sel .card { border-color: var(--sel); box-shadow: 0 0 0 1px var(--sel), 0 8px 30px #00000080; }
 .node .stack { display: none; position: absolute; inset: 0; transform: translate(6px, -6px); border: 1px solid var(--ln2); border-radius: 10px; background: var(--p1); }
@@ -160,7 +160,7 @@ input, select { font: inherit; color: inherit; }
 .note h2 { margin: 0 0 3px; font-size: 13px; font-weight: 600; color: #f4f4f6; }
 .note p { margin: 0; }
 .note b, .note strong { color: var(--tx); }
-.textcard { padding: 14px 16px; background: var(--p3); border-color: var(--ln3); box-shadow: inset 3px 0 0 var(--c, transparent); }
+.textcard { padding: 14px 16px; background: var(--card2, var(--p3)); border-color: var(--card-ln2, var(--ln3)); box-shadow: inset 3px 0 0 var(--c, transparent); }
 .tbody { outline: none; font-size: 12.5px; line-height: 1.55; color: #b4b4bc; min-height: 18px; cursor: default; }
 .tbody:empty::before { content: 'Type a note…'; color: var(--dim2); }
 .node.editing .tbody { cursor: text; user-select: text; }
@@ -566,7 +566,7 @@ body.drag-over .canvas::after { content: 'Drop to add to the canvas'; position: 
 .annos .anno-handle[data-h="e"], .annos .anno-handle[data-h="w"] { cursor: ew-resize; }
 .annos .anno-handle.rot { cursor: grab; }
 .anno-closer { fill: none; stroke: var(--tx2); stroke-width: 1.5; stroke-dasharray: 5 5; vector-effect: non-scaling-stroke; opacity: .7; }
-.anno-marquee { fill: #4d9fff14; stroke: var(--sel); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.anno-marquee { fill: color-mix(in srgb, var(--sel) 8%, transparent); stroke: var(--sel); stroke-width: 1; vector-effect: non-scaling-stroke; }
 
 /* ── pen / touch: never let the browser turn a drag into a pan gesture (it cancels the pointer) ── */
 .canvas, .snip-overlay, .reader .rd-title, .rd-resize, .drawer .trk, .drawer .ruler, .drawer .overview, .drawer .vbox, .drawer .crop, .dr-grip, .minimap, .shelf, .group-grip { touch-action: none; }
@@ -626,3 +626,37 @@ body.drag-over .canvas::after { content: 'Drop to add to the canvas'; position: 
 .ex-presets .btn.on { background: var(--tx); color: var(--bg); border-color: var(--tx); }
 .ex-warn { color: #ff8a8a; font-size: 12px; min-height: 0; }
 .ex-warn:empty { display: none; }
+
+/* ── shelf canvas themes ── */
+.th-pop { position: fixed; z-index: 350; width: 380px; padding: 16px; border-radius: 14px; background: var(--p2); border: 1px solid var(--ln3); box-shadow: 0 30px 80px #000000d0; display: flex; flex-direction: column; gap: 12px; opacity: 0; transform: translateY(-4px); transition: opacity .15s, transform .15s; }
+.th-pop.in { opacity: 1; transform: none; }
+.th-head { display: flex; align-items: center; gap: 8px; }
+.th-title { flex: 1; font-size: 14px; font-weight: 600; }
+.th-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.th-pre { display: flex; flex-direction: column; gap: 6px; text-align: left; }
+.th-mini { height: 58px; border-radius: 8px; position: relative; overflow: hidden; background-size: 10px 10px; }
+.th-mini .th-n, .th-mini .th-n2 { position: absolute; border-radius: 4px; background: var(--card, var(--p2)); }
+.th-mini .th-n { left: 12px; top: 14px; width: 38px; height: 24px; border: 1px solid var(--sel); }
+.th-mini .th-n2 { left: 58px; top: 20px; width: 30px; height: 20px; border: 1px solid var(--card-ln, var(--ln2)); }
+.th-nm { font-size: 11.5px; color: var(--tx2); }
+.th-pre:hover .th-mini { box-shadow: 0 0 0 1px var(--ln4); }
+.th-pre.on .th-mini { box-shadow: 0 0 0 2px var(--p2), 0 0 0 3.5px var(--tx); }
+.th-pre.on .th-nm { color: var(--tx); font-weight: 600; }
+.th-sep { height: 1px; background: var(--ln2); }
+.th-custom { display: flex; flex-direction: column; gap: 4px; margin-top: -4px; }
+.th-row { display: flex; align-items: center; gap: 10px; height: 34px; }
+.th-k { width: 76px; color: var(--tx3); }
+.th-sw { width: 26px; height: 26px; border-radius: 7px; border: 1px solid #ffffff22; overflow: hidden; flex: none; padding: 0; }
+.th-fill, .th-dots { display: block; width: 100%; height: 100%; }
+.th-dots { background-size: 6px 6px; }
+.th-hex { flex: 1; height: 28px; border-radius: 7px; background: var(--bg1); border: 1px solid var(--ln2); display: flex; align-items: center; padding: 0 10px; font-size: 11.5px; color: var(--tx2); }
+.th-range { width: 70px; accent-color: var(--tx); }
+.th-note { font-size: 11px; color: var(--dim); line-height: 1.5; }
+.th-actions { display: flex; gap: 8px; }
+.cp-pop { z-index: 360; }
+.tb-theme { width: 22px; height: 22px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; }
+.tb-theme:hover, .tb-theme.on { background: var(--p4); box-shadow: 0 0 0 1px #ececef55; }
+.tb-theme span { width: 12px; height: 12px; border-radius: 50%; box-shadow: 0 0 0 1px #ffffff33; }
+.shelf.themed .shelf-accent { height: 3px; background: var(--sel); }
+.shelf.themed .shelf-meta { background-color: var(--cv); background-image: radial-gradient(var(--grid) 1px, transparent 1.3px); background-size: 12px 12px; }
+.shelf.themed .mosaic, .shelf.themed .shelf-cover { background: var(--cv); }

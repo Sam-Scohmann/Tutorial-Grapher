@@ -15,6 +15,7 @@ import { store } from './store';
 import { onPanelsMoved, panelsMoved, resetPanels } from './panels';
 import { promptBox, toast } from './ui';
 import { openSettings } from './settings';
+import { GRAPHITE, presetName, themePicker } from './theme';
 import { h, icon, isTyping } from './util';
 
 const win = getCurrentWindow();
@@ -98,7 +99,34 @@ function setCrumbs() {
     h('button', { class: 'crumb-link', onclick: () => goLibrary() }, 'Shelves'),
     h('span', { class: 'sep' }, '/'),
     name,
+    themeDot(),
   );
+}
+
+/** Title-bar dot showing the shelf's canvas theme; opens the theme picker. */
+function themeDot(): HTMLElement {
+  const dot = h('span');
+  const paint = () => {
+    const t = store.p?.theme ?? GRAPHITE;
+    dot.style.background = `conic-gradient(${t.bg} 0 50%, ${t.accent} 0 100%)`;
+    btn.title = `Canvas theme: ${presetName(store.p?.theme)}`;
+  };
+  const btn: HTMLElement = h('button', {
+    class: 'tb-theme',
+    onclick: () => {
+      if (!store.p) return;
+      btn.classList.add('on');
+      themePicker(btn, store.p.theme, (t) => {
+        if (!store.p) return;
+        store.p.theme = t;
+        canvas.themeChanged();
+        paint();
+        store.touch();
+      }, () => btn.classList.remove('on'));
+    },
+  }, dot);
+  paint();
+  return btn;
 }
 
 async function goLibrary() {

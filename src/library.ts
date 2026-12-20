@@ -2,7 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { api, fileUrl } from './api';
 import { newProject } from './store';
-import type { ProjectSummary } from './types';
+import { applyTheme, themePicker } from './theme';
+import type { ProjectSummary, ShelfTheme } from './types';
 import { confirmBox, contextMenu, promptBox, toast, type MenuItem } from './ui';
 import { PALETTE, basename, h, icon, uid } from './util';
 
@@ -124,6 +125,7 @@ export class LibraryView {
       : [`${p.sources} video${p.sources === 1 ? '' : 's'}`, p.strips ? `${p.strips} clips` : 'no clips yet', p.docs ? `${p.docs} docs` : ''].filter(Boolean).join(' · ');
     const el = h('div', { class: 'shelf', dataset: { id: p.id } },
       visual,
+      h('div', { class: 'shelf-accent' }),
       h('div', { class: 'shelf-meta' },
         h('div', { class: 'shelf-row' },
           h('span', { class: `badge ${docs ? 'docs' : 'video'}` }, docs ? 'DOCS' : 'VIDEO'),
@@ -133,6 +135,7 @@ export class LibraryView {
         h('div', null, h('span', { class: 'chip' }, `edited ${ago(p.modified)}`)),
       ),
     );
+    this.themeCard(el, p.theme);
     el.addEventListener('contextmenu', (e) => { e.preventDefault(); this.menu(p, e.clientX, e.clientY); });
     el.addEventListener('pointerdown', (e) => this.dragShelf(e, p, el));
     return el;
@@ -333,12 +336,39 @@ export class LibraryView {
     contextMenu(x, y, [
       { label: 'Open', icon: 'enter', act: () => this.onOpen(p.id) },
       { label: 'Rename', icon: 'edit', act: () => this.rename(p) },
+      { label: 'Canvas theme…', icon: 'opacity', act: () => this.pickTheme(p) },
       '-',
       ...moves,
       '-',
       { label: 'Export shelf…', icon: 'film', act: () => this.exportShelf(p) },
       { label: 'Delete shelf', icon: 'trash', danger: true, act: () => this.remove(p) },
     ]);
+  }
+
+  private themeCard(el: HTMLElement, t: ShelfTheme | undefined) {
+    el.classList.toggle('themed', !!t);
+    applyTheme(el, t);
+  }
+
+  /** Change a shelf's canvas theme from its card: preview live, save when the picker closes. */
+  private pickTheme(s: ProjectSummary) {
+    const card = this.groupsEl.querySelector<HTMLElement>(`.shelf[data-id="${s.id}"]`);
+    if (!card) return;
+    const before = s.theme;
+    themePicker(card.querySelector<HTMLElement>('.shelf-meta') ?? card, s.theme, (t) => {
+      s.theme = t;
+      this.themeCard(card, t);
+    }, async () => {
+      if (s.theme === before) return;
+      try {
+        const p = await api.loadProject(s.id);
+        p.theme = s.theme;
+        if (!p.theme) delete p.theme;
+        await api.saveProject(p);
+      } catch (e) {
+        toast(`Could not save the theme: ${e}`, 'error');
+      }
+    });
   }
 
   private async rename(s: ProjectSummary) {
