@@ -11,7 +11,7 @@ import { importPaths } from './importer';
 import { makeEditable, richToolbar } from './richtext';
 import { clipKey, store, stripAspect } from './store';
 import type { Doc, DocRef, GFrame, GNode, Project, View } from './types';
-import { confirmBox, contextMenu, closeMenu, promptBox, toast, type MenuItem } from './ui';
+import { confirmBox, contextMenu, closeMenu, modal, promptBox, toast, type MenuItem } from './ui';
 import { PALETTE, clamp, dur, h, icon, rafThrottle, uid } from './util';
 
 const VIDEO_EXT = ['mp4', 'm4v', 'mkv', 'webm', 'mov', 'avi', 'wmv', 'flv', 'ts', 'mts', 'm2ts', 'mpg', 'mpeg', '3gp', 'ogv'];
@@ -32,6 +32,40 @@ interface NV {
   hover: boolean;
   wantUrl: string;
   range: [number, number] | null;
+}
+
+type Placement = 'above' | 'below' | 'left' | 'right' | 'around';
+
+/** Explode: where should the clips and stills go around the video? Null = cancelled. */
+async function askPlacement(count: number): Promise<Placement | null> {
+  let last: Placement = 'right';
+  try { last = (localStorage.getItem('tg.explodeAt') as Placement) || 'right'; } catch { /* storage unavailable */ }
+  const pics: Record<Placement, string> = {
+    above: '<rect x="22" y="30" width="26" height="16" rx="3" class="v"/><rect x="10" y="6" width="14" height="9" rx="2"/><rect x="28" y="6" width="14" height="9" rx="2"/><rect x="46" y="6" width="14" height="9" rx="2"/>',
+    below: '<rect x="22" y="6" width="26" height="16" rx="3" class="v"/><rect x="10" y="33" width="14" height="9" rx="2"/><rect x="28" y="33" width="14" height="9" rx="2"/><rect x="46" y="33" width="14" height="9" rx="2"/>',
+    left: '<rect x="40" y="16" width="26" height="16" rx="3" class="v"/><rect x="6" y="6" width="14" height="9" rx="2"/><rect x="22" y="6" width="14" height="9" rx="2"/><rect x="6" y="20" width="14" height="9" rx="2"/><rect x="22" y="20" width="14" height="9" rx="2"/><rect x="6" y="34" width="14" height="9" rx="2"/>',
+    right: '<rect x="4" y="16" width="26" height="16" rx="3" class="v"/><rect x="34" y="6" width="14" height="9" rx="2"/><rect x="50" y="6" width="14" height="9" rx="2"/><rect x="34" y="20" width="14" height="9" rx="2"/><rect x="50" y="20" width="14" height="9" rx="2"/><rect x="34" y="34" width="14" height="9" rx="2"/>',
+    around: '<rect x="22" y="17" width="26" height="15" rx="3" class="v"/><rect x="28" y="2" width="14" height="9" rx="2"/><rect x="54" y="20" width="14" height="9" rx="2"/><rect x="28" y="38" width="14" height="9" rx="2"/><rect x="2" y="20" width="14" height="9" rx="2"/>',
+  };
+  const names: Record<Placement, string> = { above: 'Above', below: 'Below', left: 'Left', right: 'Right', around: 'Around' };
+  const r = await modal((close) => {
+    const opts = (Object.keys(pics) as Placement[]).map((k) => {
+      const b = h('button', { class: 'xp-opt' + (k === last ? ' on' : ''), onclick: () => close(k) });
+      b.innerHTML = `<svg viewBox="0 0 70 48" width="70" height="48">${pics[k]}</svg>`;
+      b.append(h('span', null, names[k]));
+      if (k === last) setTimeout(() => b.focus(), 30);
+      return b;
+    });
+    return h('div', { class: 'modal xp-modal' },
+      h('div', { class: 'modal-title' }, 'Explode onto the canvas'),
+      h('div', { class: 'modal-body' }, `The video stays where it is. Where should its ${count} clip${count > 1 ? 's and stills' : ''} go? Each one gets a link from the video and back to it.`),
+      h('div', { class: 'xp-grid' }, ...opts),
+      h('div', { class: 'modal-actions' }, h('button', { class: 'btn', onclick: () => close(null) }, 'Cancel')),
+    );
+  });
+  if (!r) return null;
+  try { localStorage.setItem('tg.explodeAt', r as string); } catch { /* ignore */ }
+  return r as Placement;
 }
 
 interface Editing { id: string; cleanup: () => void; bar: HTMLElement; cp: boolean }
@@ -214,6 +248,7 @@ export class CanvasView {
 
   show() {
     this.active = true;
+    this.migrateExploded();
     applyTheme(this.el, this.p.theme);
     this.syncClips();
     this.rebuild(false);
@@ -231,13 +266,47 @@ export class CanvasView {
     this.stopEditing();
     this.p.graph.views[this.scopeKey] = { ...this.view };
     this.scope = scope;
+    if (scope) this.ensureSourceInGroup(scope);
     this.sel.clear();
     this.selLink = null;
     this.rebuild(false);
     store.touch();
   }
 
-  private inScope = (n: GNode) => n.parent === this.scope && !(n.kind === 'source' && n.exploded);
+  /** Groups exploded before the video stayed on the canvas: bring the video back beside its clips, linked. */
+  private migrateExploded() {
+    const p = this.p;
+    let changed = false;
+    for (const g of p.graph.nodes) {
+      if (g.kind !== 'source' || !g.exploded || g.ref) continue;
+      const kids = p.graph.nodes.filter((n) => (n.kind === 'clip' || n.kind === 'image') && n.sourceId === g.sourceId && n.parent === g.parent);
+      if (!kids.length || p.graph.links.some((l) => l.auto === 'explode' && (l.from === g.id || l.to === g.id))) continue;
+      const minX = Math.min(...kids.map((n) => n.x)), minY = Math.min(...kids.map((n) => n.y));
+      g.x = minX - g.w - 120;
+      g.y = minY;
+      g.frameId = kids[0].frameId ?? g.frameId ?? null;
+      for (const n of kids) {
+        p.graph.links.push({ id: uid(), from: g.id, to: n.id, auto: 'explode' }, { id: uid(), from: n.id, to: g.id, auto: 'explode' });
+      }
+      changed = true;
+    }
+    if (changed) store.touch();
+  }
+
+  /** Inside a video's group, show the video itself (left of its clips) so it can be watched there. */
+  private ensureSourceInGroup(groupId: string) {
+    const g = store.node(groupId);
+    if (g?.kind !== 'source' || g.exploded || !g.sourceId) return;
+    const kids = this.p.graph.nodes.filter((n) => n.parent === g.id);
+    if (kids.some((n) => n.ref)) return;
+    const w = Math.max(g.w, 420);
+    const x = kids.length ? Math.min(...kids.map((n) => n.x)) - w - 140 : 0;
+    const y = kids.length ? Math.min(...kids.map((n) => n.y)) : 0;
+    this.p.graph.nodes.push({ id: uid(), kind: 'source', ref: true, parent: g.id, sourceId: g.sourceId, x, y, w, h: w / (g.aspect || 16 / 9), aspect: g.aspect });
+    store.touch();
+  }
+
+  private inScope = (n: GNode) => n.parent === this.scope;
 
   rebuild(keepView = true) {
     for (const nv of this.nvs.values()) {
@@ -331,12 +400,15 @@ export class CanvasView {
       } else if (scope === g.id) {
         x = 0; y = 0;
       } else {
-        x = g.x; y = g.y;
+        x = g.x + g.w + 120; y = g.y;
       }
-      p.graph.nodes.push({
+      const clip: GNode = {
         id: uid(), kind: 'clip', parent: scope, stripId: s.id, sourceId: s.sourceId,
         x, y, w: CLIP_W, h: CLIP_W / aspect, aspect, frameId: g.exploded ? g.frameId ?? null : null,
-      });
+      };
+      p.graph.nodes.push(clip);
+      // exploded: new clips join the video's loop of links too
+      if (g.exploded) p.graph.links.push({ id: uid(), from: g.id, to: clip.id, auto: 'explode' }, { id: uid(), from: clip.id, to: g.id, auto: 'explode' });
       changed = true;
     }
     return changed;
@@ -387,13 +459,13 @@ export class CanvasView {
       const strips = n.sourceId ? store.stripsOf(n.sourceId) : [];
       const stills = n.sourceId ? this.stillsOf(n.sourceId) : 0;
       const D = src?.duration || Math.max(1, ...strips.map((s) => s.end));
-      el.classList.toggle('group', strips.length + stills > 0);
+      el.classList.toggle('group', strips.length + stills > 0 && !n.ref && !n.exploded);
       nv.sub = h('div', { class: 'node-sub' });
       const media = h('div', { class: 'media', style: { height: n.h + 'px' } }, nv.video!, nv.sub,
         h('span', { class: 'chip media-chip' }, dur(src?.duration ?? 0)),
         h('div', { class: 'ov' },
           h('button', { class: 'pb', onclick: () => n.sourceId && this.onEditMarkers(n.sourceId) }, icon('markers', 13, 1.7), 'Markers'),
-          strips.length + stills ? h('button', { class: 'pb ghost', onclick: () => this.enter(n.id) }, icon('enter', 13, 1.7), 'Enter') : null,
+          strips.length + stills && !n.ref && !n.exploded ? h('button', { class: 'pb ghost', onclick: () => this.enter(n.id) }, icon('enter', 13, 1.7), 'Enter') : null,
         ),
       );
       const bar = h('div', { class: 'bar' }, ...strips.map((s) => h('div', {
@@ -1210,37 +1282,108 @@ export class CanvasView {
 
   // ───────────────────────── groups ─────────────────────────
 
-  explode(groupId: string) {
+  /** Ask where the clips go, then spill them around the (still visible) source video. */
+  async explode(groupId: string) {
     const g = store.node(groupId);
     if (!g) return;
     this.stopEditing();
+    const kids = this.p.graph.nodes.filter((n) => n.parent === g.id && !n.ref);
+    let where: Placement = 'right';
+    if (kids.length) {
+      const r = await askPlacement(kids.length);
+      if (!r) return;
+      where = r;
+    }
     store.checkpoint();
     const p = this.p;
-    const kids = p.graph.nodes.filter((n) => n.parent === g.id);
     const frames = p.graph.frames.filter((f) => f.parent === g.id);
+    // the in-group copy of the video goes; its links carry over to the video itself
+    const refs = new Set(p.graph.nodes.filter((n) => n.parent === g.id && n.ref).map((n) => n.id));
+    if (refs.size) {
+      for (const l of p.graph.links) { if (refs.has(l.from)) l.from = g.id; if (refs.has(l.to)) l.to = g.id; }
+      p.graph.links = p.graph.links.filter((l) => l.from !== l.to);
+      p.graph.nodes = p.graph.nodes.filter((n) => !refs.has(n.id));
+    }
+    const gw = this.nvs.get(g.id)?.bw ?? g.w;
+    const gh = this.nvs.get(g.id)?.bh ?? g.h + 48;
+    const GAP = 120;
+    const nodeH = (n: GNode) => n.h + (n.kind === 'clip' ? 40 : 10);
     if (kids.length || frames.length) {
-      const minX = Math.min(...kids.map((n) => n.x), ...frames.map((f) => f.x));
-      const minY = Math.min(...kids.map((n) => n.y), ...frames.map((f) => f.y));
-      const dx = g.x - minX;
-      const dy = g.y - minY;
-      for (const n of kids) {
-        n.parent = g.parent;
-        n.x += dx;
-        n.y += dy;
-        if (!n.frameId) n.frameId = g.frameId ?? null;
+      for (const n of kids) { n.parent = g.parent; if (!n.frameId) n.frameId = g.frameId ?? null; }
+      for (const f of frames) f.parent = g.parent;
+      if (where === 'around') {
+        // a ring around the video, in timeline order
+        const order = [...kids].sort((a, b) => (store.strip(a.stripId)?.start ?? a.time ?? 0) - (store.strip(b.stripId)?.start ?? b.time ?? 0));
+        const mw = Math.max(...order.map((n) => n.w)), mh = Math.max(...order.map(nodeH));
+        const cx = g.x + gw / 2, cy = g.y + gh / 2;
+        const ring = (order.length * (Math.max(mw, mh) + 60)) / (2 * Math.PI);
+        const rx = Math.max(gw / 2 + mw / 2 + GAP, ring), ry = Math.max(gh / 2 + mh / 2 + GAP, ring * 0.75);
+        order.forEach((n, i) => {
+          const a = -Math.PI / 2 + (2 * Math.PI * i) / order.length;
+          n.x = cx + rx * Math.cos(a) - n.w / 2;
+          n.y = cy + ry * Math.sin(a) - nodeH(n) / 2;
+        });
+        for (const f of frames) { f.x += cx - f.x; f.y += cy + ry + mh; }
+      } else {
+        // keep the arrangement from inside the group, set beside the video
+        const all = [...kids.map((n) => ({ x: n.x, y: n.y, r: n.x + n.w, b: n.y + nodeH(n) })), ...frames.map((f) => ({ x: f.x, y: f.y, r: f.x + f.w, b: f.y + f.h }))];
+        const minX = Math.min(...all.map((b) => b.x)), minY = Math.min(...all.map((b) => b.y));
+        const bw = Math.max(...all.map((b) => b.r)) - minX, bh = Math.max(...all.map((b) => b.b)) - minY;
+        const at = where === 'right' ? { x: g.x + gw + GAP, y: g.y }
+          : where === 'left' ? { x: g.x - GAP - bw, y: g.y }
+          : where === 'below' ? { x: g.x, y: g.y + gh + GAP }
+          : { x: g.x, y: g.y - GAP - bh };
+        const dx = at.x - minX, dy = at.y - minY;
+        for (const n of kids) { n.x += dx; n.y += dy; }
+        for (const f of frames) { f.x += dx; f.y += dy; }
       }
-      for (const f of frames) { f.parent = g.parent; f.x += dx; f.y += dy; }
-      this.makeRoom(g, kids, frames);
+      if (where === 'right' || where === 'below') this.makeRoom(g, kids, frames);
+      else this.pushAside(g, kids, frames, where);
+      // the video links to each clip / still, and each links back to the video
+      for (const n of kids) {
+        if (n.kind !== 'clip' && n.kind !== 'image') continue;
+        if (!p.graph.links.some((l) => l.from === g.id && l.to === n.id)) p.graph.links.push({ id: uid(), from: g.id, to: n.id, auto: 'explode' });
+        if (!p.graph.links.some((l) => l.from === n.id && l.to === g.id)) p.graph.links.push({ id: uid(), from: n.id, to: g.id, auto: 'explode' });
+      }
     }
     g.exploded = true;
     if (this.scope === g.id) {
       this.p.graph.views[this.scopeKey] = { ...this.view };
       this.scope = g.parent;
     }
-    this.sel = new Set(kids.map((n) => n.id));
+    this.sel = new Set([g.id, ...kids.map((n) => n.id)]);
     store.commit('graph');
     this.rebuild(true);
-    toast(`Exploded ${kids.length} clip${kids.length === 1 ? '' : 's'} onto the canvas`, 'ok');
+    toast(`Exploded ${kids.length} item${kids.length === 1 ? '' : 's'} ${where === 'around' ? 'around' : where === 'left' || where === 'right' ? `to the ${where} of` : where} the video`, 'ok');
+  }
+
+  /** Left / above / around: move whatever the spilled items now cover out of the way, and grow the host frame. */
+  private pushAside(g: GNode, kids: GNode[], innerFrames: GFrame[], where: Placement) {
+    const p = this.p;
+    const GAP = 44;
+    const moved = new Set<string>([...kids.map((n) => n.id), ...innerFrames.map((f) => f.id), g.id]);
+    const boxOf = (n: GNode) => ({ x: n.x, y: n.y, w: this.nvs.get(n.id)?.bw ?? n.w, h: this.nvs.get(n.id)?.bh ?? n.h + 60 });
+    const boxes = [...kids.map(boxOf), ...innerFrames.map((f) => ({ x: f.x, y: f.y, w: f.w, h: f.h }))];
+    const hit = (a: { x: number; y: number; w: number; h: number }) => boxes.some((b) => a.x < b.x + b.w + GAP && a.x + a.w + GAP > b.x && a.y < b.y + b.h + GAP && a.y + a.h + GAP > b.y);
+    const cx = g.x + g.w / 2, cy = g.y + g.h / 2;
+    for (const n of p.graph.nodes) {
+      if (moved.has(n.id) || n.parent !== g.parent || (n.frameId ?? null) !== (g.frameId ?? null)) continue;
+      const b = boxOf(n);
+      if (!hit(b)) continue;
+      // shove it further out in the direction it already lies from the video
+      const ux = where === 'left' ? -1 : where === 'above' ? 0 : Math.sign(b.x + b.w / 2 - cx) || 1;
+      const uy = where === 'above' ? -1 : where === 'left' ? 0 : Math.sign(b.y + b.h / 2 - cy) || 1;
+      for (let k = 0; k < 60 && hit(boxOf(n)); k++) { n.x += ux * 40; n.y += uy * 40; }
+    }
+    const host = g.frameId ? p.graph.frames.find((f) => f.id === g.frameId) : null;
+    if (!host) return;
+    const all = p.graph.nodes.filter((n) => n.frameId === host.id && n.parent === g.parent).map(boxOf);
+    if (!all.length) return;
+    const x0 = Math.min(host.x, ...all.map((b) => b.x - GAP * 0.65));
+    const y0 = Math.min(host.y, ...all.map((b) => b.y - GAP * 0.65 - 30));
+    const x1 = Math.max(host.x + host.w, ...all.map((b) => b.x + b.w + GAP * 0.65));
+    const y1 = Math.max(host.y + host.h, ...all.map((b) => b.y + b.h + GAP * 0.65));
+    Object.assign(host, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
   }
 
   /**
@@ -1305,15 +1448,14 @@ export class CanvasView {
     const g = store.sourceNode(sourceId);
     if (!g || !g.exploded) return;
     store.checkpoint();
-    const kids = this.p.graph.nodes.filter((n) => n.kind === 'clip' && n.sourceId === sourceId && n.parent === g.parent);
+    const kids = this.p.graph.nodes.filter((n) => (n.kind === 'clip' || n.kind === 'image') && n.sourceId === sourceId && n.parent === g.parent);
     if (kids.length) {
       const minX = Math.min(...kids.map((n) => n.x));
       const minY = Math.min(...kids.map((n) => n.y));
-      g.x = minX;
-      g.y = minY;
-      g.frameId = kids[0].frameId ?? g.frameId ?? null;
       for (const n of kids) { n.parent = g.id; n.x -= minX; n.y -= minY; n.frameId = null; }
     }
+    const ids = new Set([g.id, ...kids.map((n) => n.id)]);
+    this.p.graph.links = this.p.graph.links.filter((l) => !(l.auto === 'explode' && ids.has(l.from) && ids.has(l.to)));
     g.exploded = false;
     this.sel = new Set([g.id]);
     store.commit('graph');
@@ -1411,10 +1553,12 @@ export class CanvasView {
     } else if (scope === g.id) { x = 0; y = 0; }
     else { x = g.x; y = g.y + g.h + 120; }
     store.checkpoint();
-    this.p.graph.nodes.push({
+    const still: GNode = {
       id: uid(), kind: 'image', parent: scope, sourceId, path, time, name: store.source(sourceId)?.name,
       x, y, w: 300, h: 300 / aspect, aspect, frameId: g.exploded ? g.frameId ?? null : null,
-    });
+    };
+    this.p.graph.nodes.push(still);
+    if (g.exploded) this.p.graph.links.push({ id: uid(), from: g.id, to: still.id, auto: 'explode' }, { id: uid(), from: still.id, to: g.id, auto: 'explode' });
     store.commit('strips');
   }
 
@@ -1456,7 +1600,7 @@ export class CanvasView {
     if (!this.sel.size) return;
     const nodes = [...this.sel].map((id) => store.node(id)).filter(Boolean) as GNode[];
     const frames = [...this.sel].map((id) => this.frame(id)).filter(Boolean) as GFrame[];
-    const sources = nodes.filter((n) => n.kind === 'source');
+    const sources = nodes.filter((n) => n.kind === 'source' && !n.ref);
     const stripCount = sources.reduce((a, n) => a + store.stripsOf(n.sourceId!).length, 0);
     if (stripCount) {
       const ok = await confirmBox(
@@ -1471,7 +1615,7 @@ export class CanvasView {
     for (const n of nodes) {
       dead.add(n.id);
       if (n.kind === 'clip' && n.stripId && !p.graph.dismissed.includes(n.stripId)) p.graph.dismissed.push(n.stripId);
-      if (n.kind === 'source' && n.sourceId) {
+      if (n.kind === 'source' && n.sourceId && !n.ref) {
         deadScopes.add(n.id);
         const sid = n.sourceId;
         const strips = new Set(p.strips.filter((s) => s.sourceId === sid).map((s) => s.id));
@@ -1531,7 +1675,8 @@ export class CanvasView {
         const strips = store.stripsOf(n.sourceId!);
         const hidden = strips.filter((s) => this.p.graph.dismissed.includes(s.id)).length;
         items.push({ label: 'Edit markers', icon: 'markers', kbd: 'E', act: () => this.onEditMarkers(n.sourceId!) });
-        if (this.hasGroup(n.sourceId!)) {
+        if (n.exploded) items.push({ label: 'Regroup clips into the video', icon: 'regroup', act: () => this.regroup(n.sourceId!) });
+        else if (this.hasGroup(n.sourceId!) && !n.ref) {
           items.push({ label: 'Enter group', icon: 'enter', kbd: 'Enter', act: () => this.enter(n.id) });
           items.push({ label: 'Explode onto canvas', icon: 'explode', act: () => this.explode(n.id) });
         }
@@ -1706,7 +1851,7 @@ export class CanvasView {
         if (one?.sourceId) this.onEditMarkers(one.sourceId, one.stripId);
         return true;
       case 'enter':
-        if (one?.kind === 'source' && this.hasGroup(one.sourceId!)) this.enter(one.id);
+        if (one?.kind === 'source' && !one.ref && !one.exploded && this.hasGroup(one.sourceId!)) this.enter(one.id);
         else if (one?.kind === 'text') this.startEditing(one.id);
         return true;
       case '=': case '+': this.zoomKey(1.25); return true;

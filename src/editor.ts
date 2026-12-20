@@ -42,6 +42,8 @@ export class MarkerEditor {
   private endedFired = false;
   // fullscreen viewing
   private fs = false;
+  /** Fullscreen with the floating tools hidden (` toggles). */
+  private bare = false;
   private idleTimer = 0;
 
   private stillEl: HTMLElement;
@@ -168,7 +170,7 @@ export class MarkerEditor {
     this.nextBtn = h('button', { class: 'btn sm nav-btn', onclick: () => this.next() });
     this.autoBtn = h('button', { class: 'btn sm auto-btn', title: 'When a clip or video ends, carry on along its link (or offer the choices)', onclick: () => this.setAutoNext(!this.autoNext) },
       h('span', { class: 'tgl' }), 'Auto-next');
-    const fsBtn = h('button', { class: 'btn sm fs-btn', title: 'Fullscreen (`)', onclick: () => this.setFullscreen(!this.fs) }, h('span', { class: 'kbd' }, '`'), 'Fullscreen');
+    const fsBtn = h('button', { class: 'btn sm fs-btn', title: 'Fullscreen (F) · ` hides / shows the tools over the video', onclick: () => this.setFullscreen(!this.fs) }, h('span', { class: 'kbd' }, 'F'), 'Fullscreen');
 
     this.el = h('div', { class: 'drawer' },
       grip,
@@ -1124,7 +1126,7 @@ export class MarkerEditor {
     const keys = h('div', { class: 'keys' }, ...[
       ['Space', 'Play / pause'], ['← →', 'Step a frame · Shift: 1 s'], ['I / O', 'Mark in / out → strip'],
       ['M', 'Strip at playhead'], ['C', 'Toggle crop box'], ['N', 'Add info note'], ['S', 'Cropped still → image'], ['Z', 'Zoom video (Ctrl+wheel)'], ['L', 'Loop selected strip'],
-      ['[ ]', 'Previous / next linked video'], ['`', 'Fullscreen'], ['Del', 'Delete selection'], ['Esc', 'Close editor'],
+      ['[ ]', 'Previous / next linked video'], ['F', 'Fullscreen'], ['`', 'Hide / show tools over the video'], ['Del', 'Delete selection'], ['Esc', 'Close editor'],
     ].map(([k, d]) => h('div', { class: 'key-row' }, h('span', { class: 'kbd' }, k), h('span', null, d))));
     const keysBtn = h('button', { class: 'kbd keys-btn' + (this.showKeys ? ' on' : ''), title: 'Keyboard shortcuts', onclick: () => { this.showKeys = !this.showKeys; this.renderInspector(); } }, '?');
     const head = h('div', { class: 'insp-row' },
@@ -1216,7 +1218,8 @@ export class MarkerEditor {
       if (e.key === 'Escape') { this.closeChooser(); return true; }
       if (/^[1-9]$/.test(e.key)) { this.chooserPick?.(+e.key - 1); return true; }
     }
-    if (e.key === '`') { this.setFullscreen(!this.fs); return true; }
+    if (e.key === '`' || e.key === '~') { this.toggleTools(); return true; }
+    if (!this.stillMode && (e.key === 'f' || e.key === 'F')) { this.setFullscreen(!this.fs); return true; }
     if (e.key === ']') { this.next(); return true; }
     if (e.key === '[') { this.prev(); return true; }
     if (e.key === 'Escape' && this.fs) { this.setFullscreen(false); return true; }
@@ -1376,11 +1379,13 @@ export class MarkerEditor {
 
   // ───────────────────────── fullscreen ─────────────────────────
 
-  private setFullscreen(on: boolean) {
+  private setFullscreen(on: boolean, bare = false) {
     if (on === this.fs) return;
     if (on && !this.isOpen) return;
     this.fs = on;
+    this.bare = on && bare;
     this.el.classList.toggle('fs', on);
+    this.el.classList.toggle('bare', this.bare);
     this.el.classList.remove('idle');
     this.el.querySelector<HTMLElement>('.fs-btn')?.classList.toggle('on', on);
     getCurrentWindow().setFullscreen(on).catch(() => {});
@@ -1388,15 +1393,20 @@ export class MarkerEditor {
     this.wake();
   }
 
-  /** Fullscreen: show the floating tools, then fade them out after 2 s without mouse movement while playing. */
+  /** ` : hide / show the tools floating over the fullscreen video (outside fullscreen: go fullscreen, video only). */
+  private toggleTools() {
+    if (!this.fs) { this.setFullscreen(true, true); return; }
+    this.bare = !this.bare;
+    this.el.classList.toggle('bare', this.bare);
+    this.wake();
+  }
+
+  /** Fullscreen with the tools hidden: the cursor hides too after 2 s without moving. */
   private wake() {
     clearTimeout(this.idleTimer);
     this.el.classList.remove('idle');
-    if (!this.fs) return;
-    this.idleTimer = window.setTimeout(() => {
-      const busy = this.el.querySelector('.dr-head:hover, .transport:hover, .timeline:hover, .next-chooser, .chapter-done');
-      if (this.fs && !this.video.paused && !busy) this.el.classList.add('idle');
-    }, 2000);
+    if (!this.fs || !this.bare) return;
+    this.idleTimer = window.setTimeout(() => { if (this.fs && this.bare) this.el.classList.add('idle'); }, 2000);
   }
 
 

@@ -699,9 +699,9 @@ body.drag-over .canvas::after { content: 'Drop to add to the canvas'; position: 
 .drawer.fs .timeline { bottom: 16px; padding: 10px 12px; }
 .drawer.fs .transport { bottom: 178px; height: 46px; padding: 0 8px; }
 .drawer.fs .subline { bottom: 250px; transition: bottom .35s; }
-.drawer.fs.idle { cursor: none; }
-.drawer.fs.idle .dr-head, .drawer.fs.idle .transport, .drawer.fs.idle .timeline { opacity: 0; pointer-events: none; }
-.drawer.fs.idle .subline { bottom: 48px; }
+.drawer.fs.idle, .drawer.fs.idle * { cursor: none !important; }
+.drawer.fs.bare .dr-head, .drawer.fs.bare .transport, .drawer.fs.bare .timeline { opacity: 0; pointer-events: none; }
+.drawer.fs.bare .subline { bottom: 48px; }
 .drawer.fs .fs-btn.on { background: var(--tx); color: var(--bg); border-color: var(--tx); }
 
 /* ── marker sidebar ── */
@@ -737,3 +737,12 @@ body.drag-over .canvas::after { content: 'Drop to add to the canvas'; position: 
 .nt.live .nt-t { background: var(--c); color: var(--bg); }
 .trk .st { transition: opacity .3s; }
 .trk.following .st:not(.live) { opacity: .15; }
+
+/* ── explode placement ── */
+.xp-modal { width: 470px; }
+.xp-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+.xp-opt { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 4px 8px; border-radius: 10px; border: 1px solid var(--ln3); color: var(--tx2); font-size: 11.5px; }
+.xp-opt:hover, .xp-opt:focus-visible { border-color: var(--ln4); background: var(--p4); outline: none; }
+.xp-opt.on { border-color: var(--tx); color: var(--tx); }
+.xp-opt svg rect { fill: #26262b; stroke: #5c5c64; stroke-width: 1; }
+.xp-opt svg rect.v { fill: #4d9fff33; stroke: #4d9fff; }

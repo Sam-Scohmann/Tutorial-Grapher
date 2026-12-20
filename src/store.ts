@@ -95,7 +95,7 @@ class Store {
     return (this.p?.strips ?? []).filter((s) => s.sourceId === sourceId).sort((a, b) => a.start - b.start);
   }
   sourceNode(sourceId: string): GNode | undefined {
-    return this.p?.graph.nodes.find((n) => n.kind === 'source' && n.sourceId === sourceId);
+    return this.p?.graph.nodes.find((n) => n.kind === 'source' && n.sourceId === sourceId && !n.ref);
   }
 }
 

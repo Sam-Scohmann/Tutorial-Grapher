@@ -12,20 +12,25 @@ export function videoNodeFor(sourceId: string, stripId?: string): GNode | undefi
     const clip = nodes.find((n) => n.kind === 'clip' && n.stripId === stripId);
     if (clip) return clip;
   }
-  return nodes.find((n) => n.kind === 'source' && n.sourceId === sourceId);
+  return nodes.find((n) => n.kind === 'source' && n.sourceId === sourceId && !n.ref);
 }
 
 function linked(id: string, dir: 'out' | 'in'): GNode[] {
   const p = store.p;
   if (!p) return [];
+  // a source and its in-group copies are one video: links on either count
+  const me = store.node(id);
+  const same = new Set([id]);
+  if (me?.kind === 'source') for (const n of p.graph.nodes) if (n.kind === 'source' && n.sourceId === me.sourceId) same.add(n.id);
   const seen = new Set<string>();
   const out: GNode[] = [];
   for (const l of p.graph.links) {
-    const other = dir === 'out' ? (l.from === id ? l.to : null) : (l.to === id ? l.from : null);
-    if (!other || other === id || seen.has(other)) continue;
-    const n = store.node(other);
-    if (!isVideo(n)) continue;
-    seen.add(other);
+    const other = dir === 'out' ? (same.has(l.from) ? l.to : null) : (same.has(l.to) ? l.from : null);
+    if (!other || same.has(other)) continue;
+    let n = store.node(other);
+    if (n?.ref) n = store.sourceNode(n.sourceId!) ?? n;
+    if (!isVideo(n) || same.has(n.id) || seen.has(n.id)) continue;
+    seen.add(n.id);
     out.push(n);
   }
   return out;

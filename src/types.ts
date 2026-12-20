@@ -63,6 +63,8 @@ export interface GNode {
   frameId?: string | null;
   loop?: boolean;
   exploded?: boolean;
+  /** A source node shown inside its own group so the video can be watched there (not a separate video). */
+  ref?: boolean;
   color?: string;
 }
 
@@ -125,7 +127,14 @@ export interface Anno {
 
 export interface AnnoLayer { name: string; visible: boolean; locked: boolean; opacity: number }
 
-export interface GLink { id: string; from: string; to: string; color?: string }
+export interface GLink {
+  id: string;
+  from: string;
+  to: string;
+  color?: string;
+  /** Made by Explode (source ⇄ its clips); Regroup removes them. */
+  auto?: 'explode';
+}
 
 export interface GFrame {
   id: string;
