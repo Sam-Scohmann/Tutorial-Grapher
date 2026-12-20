@@ -1552,6 +1552,8 @@ export class CanvasView {
       }
       if (n.kind === 'source' || n.kind === 'clip') items.push({ label: n.loop ? 'Stop looping' : 'Keep looping', icon: 'loop', kbd: 'P', act: () => this.toggleLoop([...this.sel]) });
       if (this.sel.size > 1) items.push({ label: 'Frame selection', icon: 'frame', kbd: 'F', act: () => this.frameSelection() });
+      const vids = [...this.sel].map((id) => store.node(id)).filter((x) => x?.kind === 'source' || x?.kind === 'clip');
+      if (vids.length > 1) items.push({ label: `Link ${vids.length} videos in order`, icon: 'link', act: () => this.linkInOrder(vids as GNode[]) });
       items.push({ label: this.sel.size > 1 ? `Save ${this.sel.size} items…` : n.kind === 'clip' ? 'Save clip…' : n.kind === 'source' ? 'Save video…' : n.kind === 'text' ? 'Save as text…' : 'Save…', icon: 'save', kbd: 'Ctrl+Shift+S', act: () => this.exportSelection(true) });
       if (n.frameId) items.push({ label: 'Remove from frame', act: () => { store.checkpoint(); n.frameId = null; store.commit('graph'); } });
       items.push('-', { label: n.kind === 'clip' ? 'Remove from canvas' : 'Delete', icon: 'trash', kbd: 'Del', danger: true, act: () => this.deleteSelection() });
@@ -1626,6 +1628,24 @@ export class CanvasView {
     this.sel = new Set(created);
     this.refreshSel();
     requestAnimationFrame(() => this.fit(true));
+  }
+
+  /** Chain videos with links, by name (clips: by source name, then start time). Existing links are kept. */
+  private linkInOrder(nodes: GNode[]) {
+    const key = (n: GNode) => store.source(n.sourceId)?.name ?? '';
+    const start = (n: GNode) => store.strip(n.stripId)?.start ?? -1;
+    const sorted = [...nodes].sort((a, b) => key(a).localeCompare(key(b), undefined, { numeric: true, sensitivity: 'base' }) || start(a) - start(b));
+    store.checkpoint();
+    let added = 0;
+    for (let i = 1; i < sorted.length; i++) {
+      const from = sorted[i - 1].id, to = sorted[i].id;
+      if (this.p.graph.links.some((l) => l.from === from && l.to === to)) continue;
+      this.p.graph.links.push({ id: uid(), from, to });
+      added++;
+    }
+    store.commit('graph');
+    this.drawLinks();
+    toast(added ? `Linked ${added} step${added > 1 ? 's' : ''} in order` : 'Already linked in order', added ? 'ok' : 'info');
   }
 
   /** Save what's selected: nodes (and the contents of selected frames), or annotations while annotating. `nodes` = from a node's menu. */

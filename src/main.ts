@@ -79,6 +79,7 @@ canvas.onEditMarkers = (sourceId, stripId) => {
   canvas.revealFor(sourceId, stripId, editor.el.offsetHeight);
 };
 editor.onClose = () => canvas.el.focus({ preventScroll: true });
+editor.onNavigate = (sourceId, stripId) => canvas.revealFor(sourceId, stripId, editor.el.offsetHeight);
 editor.onStill = (sourceId, path, time, w, hgt) => canvas.addStill(sourceId, path, time, w, hgt);
 
 let mode: 'library' | 'canvas' = 'library';

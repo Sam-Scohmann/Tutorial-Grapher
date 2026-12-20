@@ -100,6 +100,7 @@ export async function importPaths(paths: string[], at: { x: number; y: number },
       p.graph.frames.push(frame);
     }
     let y = cy + pad;
+    const videos: string[] = [];
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const it = fresh[r * cols + c];
@@ -113,6 +114,7 @@ export async function importPaths(paths: string[], at: { x: number; y: number },
         } else if (it.src) {
           p.sources[it.src.id] = it.src;
           node = { ...base, kind: 'source', sourceId: it.src.id };
+          videos.push(node.id);
         } else {
           node = { ...base, kind: 'image', path: it.img!.path, name: it.img!.name };
         }
@@ -121,6 +123,8 @@ export async function importPaths(paths: string[], at: { x: number; y: number },
       }
       y += heights[r] + GAP;
     }
+    // a folder's videos are a sequence: link them in order (chapters stay separate)
+    if (framed) for (let i = 1; i < videos.length; i++) p.graph.links.push({ id: uid(), from: videos[i - 1], to: videos[i] });
     cx += fw + FRAME_GAP;
     rowH = Math.max(rowH, fh);
   }

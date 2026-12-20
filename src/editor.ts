@@ -7,6 +7,9 @@ import { PALETTE, clamp, fmt, h, icon, textOf, uid } from './util';
 import { toast } from './ui';
 import { cueAt, cuesNow, subtitles } from './subs';
 import { canEscalate, ensureProxy, eta, onProxyProgress, playPath } from './playback';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { nextOf, nodeLabel, nodeLength, prevOf, videoNodeFor } from './sequence';
+import type { GNode } from './types';
 
 const LABEL_W = 70;
 const SNAP_PX = 8;
@@ -21,6 +24,25 @@ export class MarkerEditor {
   onClose: () => void = () => {};
   /** Called with a captured still so the canvas can add it as an image node. */
   onStill: (sourceId: string, path: string, time: number, w: number, h: number) => void = () => {};
+  /** Previous / Next moved to another video: let the canvas follow. */
+  onNavigate: (sourceId: string, stripId?: string) => void = () => {};
+
+  // linked playback
+  /** Canvas node being watched (its links drive Previous / Next). */
+  private navNode: string | null = null;
+  private history: string[] = [];
+  private watched = new Set<string>();
+  private autoNext = false;
+  private prevBtn!: HTMLButtonElement;
+  private nextBtn!: HTMLButtonElement;
+  private autoBtn!: HTMLButtonElement;
+  private chooser: HTMLElement | null = null;
+  private chooserPick: ((i: number) => void) | null = null;
+  private lastT = 0;
+  private endedFired = false;
+  // fullscreen viewing
+  private fs = false;
+  private idleTimer = 0;
 
   private stillEl: HTMLElement;
   private stillLabel: HTMLElement;
@@ -135,10 +157,17 @@ export class MarkerEditor {
     this.loopBtn = h('button', { class: 'btn sm', title: 'Loop the selected strip (L)', onclick: () => this.setLoop(!this.loopStrip) }, icon('loop', 14), 'Loop strip');
     this.head = h('div', { class: 'dr-title' });
     const grip = h('div', { class: 'dr-grip' });
+    try { this.autoNext = localStorage.getItem('tg.autoNext') === 'on'; } catch { /* storage unavailable */ }
+    this.prevBtn = h('button', { class: 'btn sm nav-btn', onclick: () => this.prev() });
+    this.nextBtn = h('button', { class: 'btn sm nav-btn', onclick: () => this.next() });
+    this.autoBtn = h('button', { class: 'btn sm auto-btn', title: 'When a clip or video ends, carry on along its link (or offer the choices)', onclick: () => this.setAutoNext(!this.autoNext) },
+      h('span', { class: 'tgl' }), 'Auto-next');
+    const fsBtn = h('button', { class: 'btn sm fs-btn', title: 'Fullscreen (`)', onclick: () => this.setFullscreen(!this.fs) }, h('span', { class: 'kbd' }, '`'), 'Fullscreen');
 
     this.el = h('div', { class: 'drawer' },
       grip,
-      h('div', { class: 'dr-head' }, this.head, h('div', { class: 'grow' }), this.loopBtn, this.renderBtn,
+      h('div', { class: 'dr-head' }, this.head, h('div', { class: 'grow' }),
+        this.prevBtn, this.nextBtn, this.autoBtn, h('span', { class: 'dr-sep' }), fsBtn, this.loopBtn, this.renderBtn,
         h('button', { class: 'ib', title: 'Close (Esc)', onclick: () => this.close() }, icon('close', 15))),
       h('div', { class: 'dr-body' },
         h('div', { class: 'dr-left' }, this.stage, transport, timeline, tlHint),
@@ -152,7 +181,13 @@ export class MarkerEditor {
     this.video.addEventListener('loadedmetadata', () => this.onMeta());
     this.video.addEventListener('error', () => this.onVideoError());
     this.video.addEventListener('play', () => this.syncPlay());
-    this.video.addEventListener('pause', () => this.syncPlay());
+    this.video.addEventListener('pause', () => { this.syncPlay(); this.wake(); });
+    this.video.addEventListener('ended', () => this.reachedEnd());
+    this.video.addEventListener('play', () => { this.el.querySelector('.chapter-done')?.remove(); this.endedFired = false; this.wake(); });
+    this.el.addEventListener('pointermove', () => this.wake());
+    this.el.addEventListener('pointerdown', (e) => {
+      if (this.chooser && !(e.target as HTMLElement).closest('.next-chooser, .nav-btn')) this.closeChooser();
+    });
     this.video.addEventListener('click', () => { if (!this.panned) this.togglePlay(); this.panned = false; });
     this.stage.addEventListener('wheel', (e) => this.onVideoWheel(e), { passive: false });
     this.video.addEventListener('pointerdown', (e) => this.onVideoPan(e));
@@ -188,9 +223,16 @@ export class MarkerEditor {
 
   // ───────────────────────── open / close ─────────────────────────
 
-  open(sourceId: string, stripId?: string) {
+  open(sourceId: string, stripId?: string, fromNav = false) {
     const src = store.source(sourceId);
     if (!src) return;
+    this.closeChooser();
+    this.el.querySelector('.chapter-done')?.remove();
+    const node = videoNodeFor(sourceId, stripId);
+    if (!fromNav) this.history = [];
+    this.navNode = node?.id ?? null;
+    if (node) this.watched.add(node.id);
+    this.endedFired = false;
     const same = this.src?.id === sourceId;
     this.src = src;
     this.isOpen = true;
@@ -213,7 +255,10 @@ export class MarkerEditor {
     );
     const s = this.strip();
     if (s) this.seek(s.start);
+    else if (fromNav) this.seek(0);
+    this.lastT = this.video.currentTime;
     this.refreshAll();
+    this.updateNav();
     cancelAnimationFrame(this.raf);
     const tick = () => { this.frame(); this.raf = requestAnimationFrame(tick); };
     this.raf = requestAnimationFrame(tick);
@@ -221,6 +266,8 @@ export class MarkerEditor {
 
   close() {
     if (!this.isOpen) return;
+    this.setFullscreen(false);
+    this.closeChooser();
     this.flushEmit();
     this.isOpen = false;
     this.toggleStill(false);
@@ -356,6 +403,14 @@ export class MarkerEditor {
   private frame() {
     const t = this.video.currentTime;
     const s = this.strip();
+    // watching a clip: it ends at its strip's end
+    const nav = this.navNode ? store.node(this.navNode) : undefined;
+    const clip = nav?.kind === 'clip' ? store.strip(nav.stripId) : undefined;
+    if (clip && !this.loopStrip && !this.video.paused && this.lastT < clip.end && t >= clip.end) {
+      this.video.pause();
+      this.reachedEnd();
+    }
+    this.lastT = t;
     if (this.loopStrip && s && !this.video.paused && (t >= s.end || t < s.start - 0.25)) this.video.currentTime = s.start;
     const W = this.area.clientWidth;
     const x = (t - this.t0) * this.pps;
@@ -1048,6 +1103,14 @@ export class MarkerEditor {
       if (e.key === 'Escape' || e.key.toLowerCase() === 's') { this.toggleStill(false); return true; }
       if (e.key.toLowerCase() === 'f') { this.stillCrop = { x: 0, y: 0, w: 1, h: 1 }; this.renderStill(); return true; }
     }
+    if (this.chooser) {
+      if (e.key === 'Escape') { this.closeChooser(); return true; }
+      if (/^[1-9]$/.test(e.key)) { this.chooserPick?.(+e.key - 1); return true; }
+    }
+    if (e.key === '`') { this.setFullscreen(!this.fs); return true; }
+    if (e.key === ']') { this.next(); return true; }
+    if (e.key === '[') { this.prev(); return true; }
+    if (e.key === 'Escape' && this.fs) { this.setFullscreen(false); return true; }
     const fps = 1 / 30;
     switch (e.key) {
       case ' ': this.togglePlay(); return true;
@@ -1077,6 +1140,156 @@ export class MarkerEditor {
     }
     return false;
   }
+
+  // ───────────────────────── linked playback ─────────────────────────
+
+  private updateNav() {
+    const outs = nextOf(this.navNode);
+    const back = this.history.length ? store.node(this.history[this.history.length - 1]) : undefined;
+    const ins = prevOf(this.navNode);
+    const prevTarget = back ?? (ins.length === 1 ? ins[0] : undefined);
+    this.prevBtn.disabled = !back && !ins.length;
+    this.prevBtn.replaceChildren(h('span', { class: 'kbd' }, '['), prevTarget ? h('span', { class: 'nav-nm' }, nodeLabel(prevTarget)) : ins.length > 1 ? `Previous · ${ins.length}` : 'Previous');
+    this.prevBtn.title = this.prevBtn.disabled ? 'Nothing links to this video' : 'Previous ([)';
+    this.nextBtn.disabled = !outs.length;
+    this.nextBtn.classList.toggle('pri', outs.length > 0);
+    this.nextBtn.replaceChildren(outs.length === 1 ? h('span', { class: 'nav-nm' }, nodeLabel(outs[0])) : outs.length > 1 ? `Next · ${outs.length}` : 'Next', h('span', { class: 'kbd' }, ']'));
+    this.nextBtn.title = outs.length ? (outs.length > 1 ? `${outs.length} linked videos: choose one (])` : 'Next (])') : 'No link out of this video: draw one on the canvas';
+    this.autoBtn.classList.toggle('on', this.autoNext);
+  }
+
+  private setAutoNext(on: boolean) {
+    this.autoNext = on;
+    try { localStorage.setItem('tg.autoNext', on ? 'on' : 'off'); } catch { /* ignore */ }
+    this.updateNav();
+  }
+
+  /** Open another linked video and play it. `back` = walking back (don't record history). */
+  private go(n: GNode, back = false) {
+    if (!n.sourceId) return;
+    if (!back && this.navNode) this.history.push(this.navNode);
+    if (!n.stripId) this.selStrip = null;
+    this.open(n.sourceId, n.stripId, true);
+    this.onNavigate(n.sourceId, n.stripId);
+    this.video.play().catch(() => {});
+  }
+
+  private next() {
+    const outs = nextOf(this.navNode);
+    if (outs.length === 1) this.go(outs[0]);
+    else if (outs.length > 1) this.showChooser(outs, 'Next');
+  }
+
+  private prev() {
+    const back = this.history.pop();
+    const n = back ? store.node(back) : undefined;
+    if (n) { this.go(n, true); return; }
+    const ins = prevOf(this.navNode);
+    if (ins.length === 1) this.go(ins[0], true);
+    else if (ins.length > 1) this.showChooser(ins, 'Previous', true);
+  }
+
+  /** The clip's range or the video ran out. */
+  private reachedEnd() {
+    if (this.endedFired) return;
+    this.endedFired = true;
+    const outs = nextOf(this.navNode);
+    if (outs.length) {
+      if (!this.autoNext) return;
+      if (outs.length === 1) this.go(outs[0]);
+      else this.showChooser(outs, 'Next');
+      return;
+    }
+    const nav = this.navNode ? store.node(this.navNode) : undefined;
+    if (nav?.kind === 'source' && prevOf(nav.id).length && this.src?.chapter) this.chapterDone(this.src.chapter);
+  }
+
+  /** End of a chapter's sequence: a moment to notice it. */
+  private chapterDone(chapter: string) {
+    const all = Object.values(store.p?.sources ?? {}).filter((x) => x.chapter === chapter);
+    const seen = all.filter((x) => { const n = videoNodeFor(x.id); return !!n && this.watched.has(n.id); }).length;
+    const card = h('div', { class: 'chapter-done' },
+      h('div', { class: 'cd-check' }, '✓'),
+      h('div', { class: 'cd-title' }, 'Chapter complete'),
+      h('div', { class: 'cd-name' }, chapter),
+      h('div', { class: 'cd-meta' }, `${all.length} video${all.length > 1 ? 's' : ''}${seen ? ` · ${seen} watched this session` : ''}`),
+      h('div', { class: 'cd-actions' },
+        h('button', { class: 'btn sm', onclick: () => { card.remove(); this.seek(0); this.video.play().catch(() => {}); } }, 'Watch again'),
+        h('button', { class: 'btn sm pri', onclick: () => { card.remove(); if (this.fs) this.setFullscreen(false); else this.close(); } }, this.fs ? 'Exit fullscreen' : 'Back to canvas')),
+    );
+    this.el.querySelector('.chapter-done')?.remove();
+    this.stage.append(card);
+    this.wake();
+  }
+
+  private showChooser(list: GNode[], title: string, back = false) {
+    this.closeChooser();
+    const pick = (i: number) => { const n = list[i]; if (!n) return; this.closeChooser(); this.go(n, back); };
+    const thumb = (n: GNode) => {
+      const src = store.source(n.sourceId);
+      if (!src) return h('div', { class: 'nc-th' });
+      const strip = n.kind === 'clip' ? store.strip(n.stripId) : undefined;
+      const clip = strip ? store.p?.clips[strip.id] : undefined;
+      const url = clip && strip && clip.key === clipKey(strip, src) ? fileUrl(clip.path) + '#t=0.5'
+        : fileUrl(playPath(src, false)) + `#t=${(strip ? strip.start + 0.5 : Math.min(6, src.duration * 0.3)).toFixed(2)}`;
+      const v = h('video', { muted: true, preload: 'metadata', src: url, disablePictureInPicture: true });
+      v.muted = true;
+      return h('div', { class: 'nc-th' }, v, strip?.crop ? h('span', { class: 'chip' }, 'crop') : null);
+    };
+    this.chooser = h('div', { class: 'next-chooser' },
+      h('div', { class: 'nc-head' }, h('span', { class: 'lbl grow' }, `${title} · ${list.length} linked`), h('span', { class: 'dim' }, `1–${Math.min(9, list.length)} to pick`)),
+      ...list.map((n, i) => {
+        const strip = n.kind === 'clip' ? store.strip(n.stripId) : undefined;
+        return h('button', { class: 'nc-opt', onclick: () => pick(i) },
+          thumb(n),
+          h('div', { class: 'nc-txt' },
+            h('span', { class: 'nc-nm' }, strip ? h('span', { class: 'dot', style: { background: strip.color } }) : null, nodeLabel(n)),
+            h('span', { class: 'nc-meta' }, `${n.kind === 'clip' ? 'clip' : 'video'} · ${fmt(nodeLength(n))}`,
+              this.watched.has(n.id) ? h('span', { class: 'nc-seen' }, ' · ✓ watched') : null)),
+          i < 9 ? h('span', { class: 'kbd' }, String(i + 1)) : null);
+      }),
+    );
+    this.chooserPick = pick;
+    this.el.append(this.chooser);
+    const anchor = (back ? this.prevBtn : this.nextBtn).getBoundingClientRect();
+    const box = this.el.getBoundingClientRect();
+    const w = this.chooser.offsetWidth;
+    this.chooser.style.left = clamp(anchor.right - box.left - w, 8, box.width - w - 8) + 'px';
+    this.chooser.style.top = anchor.bottom - box.top + 8 + 'px';
+    this.wake();
+  }
+
+  private closeChooser() {
+    this.chooser?.remove();
+    this.chooser = null;
+    this.chooserPick = null;
+  }
+
+  // ───────────────────────── fullscreen ─────────────────────────
+
+  private setFullscreen(on: boolean) {
+    if (on === this.fs) return;
+    if (on && !this.isOpen) return;
+    this.fs = on;
+    this.el.classList.toggle('fs', on);
+    this.el.classList.remove('idle');
+    this.el.querySelector<HTMLElement>('.fs-btn')?.classList.toggle('on', on);
+    getCurrentWindow().setFullscreen(on).catch(() => {});
+    this.closeChooser();
+    this.wake();
+  }
+
+  /** Fullscreen: show the floating tools, then fade them out after 2 s without mouse movement while playing. */
+  private wake() {
+    clearTimeout(this.idleTimer);
+    this.el.classList.remove('idle');
+    if (!this.fs) return;
+    this.idleTimer = window.setTimeout(() => {
+      const busy = this.el.querySelector('.dr-head:hover, .transport:hover, .timeline:hover, .next-chooser, .chapter-done');
+      if (this.fs && !this.video.paused && !busy) this.el.classList.add('idle');
+    }, 2000);
+  }
+
 
   private zoomTimeline(k: number) {
     const W = this.area.clientWidth;
