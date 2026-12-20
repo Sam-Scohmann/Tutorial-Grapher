@@ -266,7 +266,6 @@ export class CanvasView {
     this.stopEditing();
     this.p.graph.views[this.scopeKey] = { ...this.view };
     this.scope = scope;
-    if (scope) this.ensureSourceInGroup(scope);
     this.sel.clear();
     this.selLink = null;
     this.rebuild(false);
@@ -277,6 +276,14 @@ export class CanvasView {
   private migrateExploded() {
     const p = this.p;
     let changed = false;
+    // copies of a video inside its own group (briefly added, then dropped): their links go to the video itself
+    const refs = new Map(p.graph.nodes.filter((n) => n.ref).map((n) => [n.id, store.sourceNode(n.sourceId!)?.id]));
+    if (refs.size) {
+      for (const l of p.graph.links) { if (refs.has(l.from)) l.from = refs.get(l.from) ?? l.from; if (refs.has(l.to)) l.to = refs.get(l.to) ?? l.to; }
+      p.graph.links = p.graph.links.filter((l) => l.from !== l.to && !refs.has(l.from) && !refs.has(l.to));
+      p.graph.nodes = p.graph.nodes.filter((n) => !n.ref);
+      changed = true;
+    }
     for (const g of p.graph.nodes) {
       if (g.kind !== 'source' || !g.exploded || g.ref) continue;
       const kids = p.graph.nodes.filter((n) => (n.kind === 'clip' || n.kind === 'image') && n.sourceId === g.sourceId && n.parent === g.parent);
@@ -291,19 +298,6 @@ export class CanvasView {
       changed = true;
     }
     if (changed) store.touch();
-  }
-
-  /** Inside a video's group, show the video itself (left of its clips) so it can be watched there. */
-  private ensureSourceInGroup(groupId: string) {
-    const g = store.node(groupId);
-    if (g?.kind !== 'source' || g.exploded || !g.sourceId) return;
-    const kids = this.p.graph.nodes.filter((n) => n.parent === g.id);
-    if (kids.some((n) => n.ref)) return;
-    const w = Math.max(g.w, 420);
-    const x = kids.length ? Math.min(...kids.map((n) => n.x)) - w - 140 : 0;
-    const y = kids.length ? Math.min(...kids.map((n) => n.y)) : 0;
-    this.p.graph.nodes.push({ id: uid(), kind: 'source', ref: true, parent: g.id, sourceId: g.sourceId, x, y, w, h: w / (g.aspect || 16 / 9), aspect: g.aspect });
-    store.touch();
   }
 
   private inScope = (n: GNode) => n.parent === this.scope;
@@ -1173,7 +1167,8 @@ export class CanvasView {
   }
 
   private onDbl = (e: MouseEvent) => {
-    const t = e.target as HTMLElement;
+    // a press on a node captures the pointer for dragging, which retargets the dblclick to the canvas itself
+    const t = (document.elementFromPoint(e.clientX, e.clientY) ?? e.target) as HTMLElement;
     if (t.closest('.cv-ui') || t.closest('.ov')) return;
     const nodeEl = t.closest<HTMLElement>('.node');
     if (nodeEl) {

@@ -63,7 +63,7 @@ export interface GNode {
   frameId?: string | null;
   loop?: boolean;
   exploded?: boolean;
-  /** A source node shown inside its own group so the video can be watched there (not a separate video). */
+  /** Legacy: a copy of a source shown inside its own group (removed when a shelf opens). */
   ref?: boolean;
   color?: string;
 }
