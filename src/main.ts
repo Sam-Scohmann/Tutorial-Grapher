@@ -76,10 +76,9 @@ window.addEventListener('pointerdown', (e) => {
 canvas.onEditMarkers = (sourceId, stripId) => {
   surface = 'editor';
   editor.open(sourceId, stripId);
-  canvas.revealFor(sourceId, stripId, editor.el.offsetHeight);
 };
 editor.onClose = () => canvas.el.focus({ preventScroll: true });
-editor.onNavigate = (sourceId, stripId) => canvas.revealFor(sourceId, stripId, editor.el.offsetHeight);
+editor.onNavigate = (sourceId, stripId) => canvas.centerOn(sourceId, stripId, editor.isOpen ? editor.el.offsetHeight : 0);
 editor.onStill = (sourceId, path, time, w, hgt) => canvas.addStill(sourceId, path, time, w, hgt);
 
 let mode: 'library' | 'canvas' = 'library';

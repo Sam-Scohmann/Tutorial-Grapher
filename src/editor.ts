@@ -24,7 +24,7 @@ export class MarkerEditor {
   onClose: () => void = () => {};
   /** Called with a captured still so the canvas can add it as an image node. */
   onStill: (sourceId: string, path: string, time: number, w: number, h: number) => void = () => {};
-  /** Previous / Next moved to another video: let the canvas follow. */
+  /** Previous / Next moved to another video: the canvas brings it into view. */
   onNavigate: (sourceId: string, stripId?: string) => void = () => {};
 
   // linked playback

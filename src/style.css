@@ -759,3 +759,13 @@ body.drag-over .canvas::after { content: 'Drop to add to the canvas'; position: 
 .xp-opt.on { border-color: var(--tx); color: var(--tx); }
 .xp-opt svg rect { fill: #26262b; stroke: #5c5c64; stroke-width: 1; }
 .xp-opt svg rect.v { fill: #4d9fff33; stroke: #4d9fff; }
+
+/* ── arrange bar + frame colour ── */
+.arrange-bar { position: absolute; z-index: 12; display: flex; align-items: center; gap: 2px; padding: 5px; background: #141416f2; border: 1px solid var(--ln3); border-radius: 12px; box-shadow: 0 14px 40px #000c; }
+.arrange-bar .lbl { padding: 0 6px; font-size: 9.5px; }
+.arrange-bar .ab { width: 32px; height: 32px; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--tx2); }
+.arrange-bar .ab:hover { background: var(--p4); color: var(--tx); }
+.ab-sep { width: 1px; height: 20px; background: var(--ln3); margin: 0 4px; }
+.frame-title .dot { width: 14px; height: 14px; cursor: pointer; box-shadow: 0 0 0 2px transparent; transition: box-shadow .12s, transform .12s; }
+.frame-title .dot:hover { box-shadow: 0 0 0 2px var(--cv), 0 0 0 3.5px var(--tx); transform: scale(1.1); }
+.frame-colors { padding: 4px; }

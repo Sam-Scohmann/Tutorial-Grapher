@@ -3,6 +3,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { api, fileUrl } from './api';
 import { exportNodes, type ImageOverlay } from './export';
 import { applyTheme, GRAPHITE } from './theme';
+import { videoNodeFor } from './sequence';
 import { cueAt, cuesNow, subtitles } from './subs';
 import { canEscalate, ensureProxy, onProxyProgress, playPath } from './playback';
 import { ensureCover } from './reader/covers';
@@ -11,7 +12,7 @@ import { importPaths } from './importer';
 import { makeEditable, richToolbar } from './richtext';
 import { clipKey, store, stripAspect } from './store';
 import type { Doc, DocRef, GFrame, GNode, Project, View } from './types';
-import { confirmBox, contextMenu, closeMenu, modal, promptBox, toast, type MenuItem } from './ui';
+import { colorPopover, confirmBox, contextMenu, closeMenu, modal, promptBox, toast, type MenuItem } from './ui';
 import { PALETTE, clamp, dur, h, icon, rafThrottle, uid } from './util';
 
 const VIDEO_EXT = ['mp4', 'm4v', 'mkv', 'webm', 'mov', 'avi', 'wmv', 'flv', 'ts', 'mts', 'm2ts', 'mpg', 'mpeg', '3gp', 'ogv'];
@@ -104,6 +105,22 @@ function settle(fixed: SBox[], movable: SBox[], dir: { x: number; y: number } | 
   }
 }
 
+type ArrangeOp = 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom' | 'hspace' | 'vspace' | 'row' | 'column' | 'grid';
+
+const ARRANGE_ICONS: Record<ArrangeOp, string> = {
+  left: '<path d="M3 2v14"/><rect x="5" y="4" width="9" height="4" rx="1"/><rect x="5" y="10" width="6" height="4" rx="1"/>',
+  hcenter: '<path d="M9 2v14"/><rect x="4" y="4" width="10" height="4" rx="1"/><rect x="5.5" y="10" width="7" height="4" rx="1"/>',
+  right: '<path d="M15 2v14"/><rect x="4" y="4" width="9" height="4" rx="1"/><rect x="7" y="10" width="6" height="4" rx="1"/>',
+  top: '<path d="M2 3h14"/><rect x="4" y="5" width="4" height="9" rx="1"/><rect x="10" y="5" width="4" height="6" rx="1"/>',
+  vcenter: '<path d="M2 9h14"/><rect x="4" y="4" width="4" height="10" rx="1"/><rect x="10" y="5.5" width="4" height="7" rx="1"/>',
+  bottom: '<path d="M2 15h14"/><rect x="4" y="4" width="4" height="9" rx="1"/><rect x="10" y="7" width="4" height="6" rx="1"/>',
+  hspace: '<path d="M2 3v12M16 3v12"/><rect x="5" y="6" width="3" height="6" rx="1"/><rect x="10" y="6" width="3" height="6" rx="1"/>',
+  vspace: '<path d="M3 2h12M3 16h12"/><rect x="6" y="5" width="6" height="3" rx="1"/><rect x="6" y="10" width="6" height="3" rx="1"/>',
+  row: '<rect x="2" y="6" width="4" height="6" rx="1"/><rect x="7" y="6" width="4" height="6" rx="1"/><rect x="12" y="6" width="4" height="6" rx="1"/>',
+  column: '<rect x="5" y="2" width="8" height="4" rx="1"/><rect x="5" y="7" width="8" height="4" rx="1"/><rect x="5" y="12" width="8" height="4" rx="1"/>',
+  grid: '<rect x="2.5" y="2.5" width="5.5" height="5.5" rx="1"/><rect x="10" y="2.5" width="5.5" height="5.5" rx="1"/><rect x="2.5" y="10" width="5.5" height="5.5" rx="1"/><rect x="10" y="10" width="5.5" height="5.5" rx="1"/>',
+};
+
 interface Editing { id: string; cleanup: () => void; bar: HTMLElement; cp: boolean }
 
 export class CanvasView {
@@ -136,6 +153,8 @@ export class CanvasView {
   anno!: Annotator;
   private mini: HTMLCanvasElement;
   private empty: HTMLElement;
+  private arrangeBar!: HTMLElement;
+  private arrangeCount!: HTMLElement;
 
   scope: string | null = null;
   view: View = { x: 0, y: 0, z: 1 };
@@ -195,8 +214,9 @@ export class CanvasView {
     );
 
     const miniWrap = h('div', { class: 'minimap-wrap cv-ui' }, this.mini);
+    this.arrangeBar = this.buildArrangeBar();
     this.annoTop = h('div', { class: 'anno-top' });
-    this.el = h('div', { class: 'canvas', tabindex: -1 }, this.world, this.empty, this.marquee, toolbar, this.crumbs, this.groupBar, miniWrap, hint, this.annoTop);
+    this.el = h('div', { class: 'canvas', tabindex: -1 }, this.world, this.empty, this.marquee, toolbar, this.crumbs, this.groupBar, miniWrap, hint, this.arrangeBar, this.annoTop);
     floatPanel(toolbar, 'toolbar');
     floatPanel(this.crumbs, 'crumbs');
     floatPanel(this.groupBar, 'groupBar');
@@ -811,6 +831,7 @@ export class CanvasView {
     const { x, y, z } = this.view;
     this.world.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${z})`;
     this.annoTop.style.transform = this.world.style.transform;
+    if (this.arrangeBar?.style.display !== 'none') this.placeArrangeBar();
     let g = GRID * z;
     while (g < 10) g *= 4;
     this.el.style.backgroundSize = `${g}px ${g}px`;
@@ -1025,6 +1046,11 @@ export class CanvasView {
     if (t.classList.contains('port') && nodeEl) return this.startLink(e, nodeEl.dataset.id!);
     if (t.classList.contains('rs') && nodeEl) return this.startResizeNode(e, nodeEl.dataset.id!);
     if (t.classList.contains('fh') && frameEl) return this.startResizeFrame(e, frameEl.dataset.id!, t.dataset.h!);
+    if (t.closest('.frame-title .dot') && frameEl) {
+      const f = this.frame(frameEl.dataset.id!);
+      if (f) this.frameColor(f, t);
+      return;
+    }
     const id = nodeEl?.dataset.id ?? frameEl?.dataset.id;
     if (id) {
       const wasSel = this.sel.has(id);
@@ -1052,6 +1078,7 @@ export class CanvasView {
   private refreshSel() {
     for (const [id, nv] of this.nvs) nv.el.classList.toggle('sel', this.sel.has(id));
     for (const [id, el] of this.fvs) el.classList.toggle('sel', this.sel.has(id));
+    this.placeArrangeBar();
   }
 
   private startMove(e: PointerEvent, done: (moved: boolean) => void) {
@@ -1090,6 +1117,7 @@ export class CanvasView {
       }
       this.drawLinks();
       this.anno.updateAnchors();
+      this.placeArrangeBar();
     }, (_ev, moved) => {
       target?.classList.remove('drop');
       this.el.classList.remove('dragging');
@@ -1697,6 +1725,16 @@ export class CanvasView {
       }
       if (n.kind === 'source' || n.kind === 'clip') items.push({ label: n.loop ? 'Stop looping' : 'Keep looping', icon: 'loop', kbd: 'P', act: () => this.toggleLoop([...this.sel]) });
       if (this.sel.size > 1) items.push({ label: 'Frame selection', icon: 'frame', kbd: 'F', act: () => this.frameSelection() });
+      if (this.selNodes().length > 1) {
+        items.push(
+          { label: 'Arrange: align left', icon: 'frame', act: () => this.arrange('left') },
+          { label: 'Arrange: align top', act: () => this.arrange('top') },
+          { label: 'Arrange: even spacing across', act: () => this.arrange('hspace') },
+          { label: 'Arrange: tidy into a row', act: () => this.arrange('row') },
+          { label: 'Arrange: tidy into a column', act: () => this.arrange('column') },
+          { label: 'Arrange: tidy into a grid', act: () => this.arrange('grid') },
+        );
+      }
       const vids = [...this.sel].map((id) => store.node(id)).filter((x) => x?.kind === 'source' || x?.kind === 'clip');
       if (vids.length > 1) items.push({ label: `Link ${vids.length} videos in order`, icon: 'link', act: () => this.linkInOrder(vids as GNode[]) });
       items.push({ label: this.sel.size > 1 ? `Save ${this.sel.size} items…` : n.kind === 'clip' ? 'Save clip…' : n.kind === 'source' ? 'Save video…' : n.kind === 'text' ? 'Save as text…' : 'Save…', icon: 'save', kbd: 'Ctrl+Shift+S', act: () => this.exportSelection(true) });
@@ -1818,6 +1856,143 @@ export class CanvasView {
     exportNodes(list, overlays);
   }
 
+  // ───────────────────────── arrange ─────────────────────────
+
+  /** Selected nodes on this canvas (frames left out). */
+  private selNodes(): NV[] {
+    return [...this.sel].map((id) => this.nvs.get(id)).filter(Boolean) as NV[];
+  }
+
+  /** Line up / space out / tidy the selected nodes. */
+  arrange(op: ArrangeOp) {
+    const list = this.selNodes();
+    if (list.length < 2) return;
+    store.checkpoint();
+    const GAP = 40;
+    const W = (v: NV) => v.bw, H = (v: NV) => v.bh;
+    const minX = Math.min(...list.map((v) => v.n.x)), minY = Math.min(...list.map((v) => v.n.y));
+    const maxX = Math.max(...list.map((v) => v.n.x + W(v))), maxY = Math.max(...list.map((v) => v.n.y + H(v)));
+    const byX = [...list].sort((a, b) => a.n.x - b.n.x), byY = [...list].sort((a, b) => a.n.y - b.n.y);
+    const spread = (sorted: NV[], axis: 'x' | 'y') => {
+      const size = axis === 'x' ? W : H;
+      const start = axis === 'x' ? minX : minY, end = axis === 'x' ? maxX : maxY;
+      const total = sorted.reduce((a, v) => a + size(v), 0);
+      const gap = Math.max(GAP / 2, (end - start - total) / (sorted.length - 1));
+      let at = start;
+      for (const v of sorted) { v.n[axis] = at; at += size(v) + gap; }
+    };
+    switch (op) {
+      case 'left': for (const v of list) v.n.x = minX; break;
+      case 'hcenter': for (const v of list) v.n.x = (minX + maxX) / 2 - W(v) / 2; break;
+      case 'right': for (const v of list) v.n.x = maxX - W(v); break;
+      case 'top': for (const v of list) v.n.y = minY; break;
+      case 'vcenter': for (const v of list) v.n.y = (minY + maxY) / 2 - H(v) / 2; break;
+      case 'bottom': for (const v of list) v.n.y = maxY - H(v); break;
+      case 'hspace': spread(byX, 'x'); break;
+      case 'vspace': spread(byY, 'y'); break;
+      case 'row': { let x = minX; for (const v of byX) { v.n.x = x; v.n.y = minY; x += W(v) + GAP; } break; }
+      case 'column': { let y = minY; for (const v of byY) { v.n.x = minX; v.n.y = y; y += H(v) + GAP; } break; }
+      case 'grid': {
+        // reading order, as square as possible; each column as wide as its widest node, each row as tall as its tallest
+        const order = [...list].sort((a, b) => (Math.abs(a.n.y - b.n.y) > 40 ? a.n.y - b.n.y : a.n.x - b.n.x));
+        const cols = Math.ceil(Math.sqrt(order.length));
+        const colW: number[] = [], rowH: number[] = [];
+        order.forEach((v, i) => { const c = i % cols, r = Math.floor(i / cols); colW[c] = Math.max(colW[c] ?? 0, W(v)); rowH[r] = Math.max(rowH[r] ?? 0, H(v)); });
+        order.forEach((v, i) => {
+          const c = i % cols, r = Math.floor(i / cols);
+          v.n.x = minX + colW.slice(0, c).reduce((a, b) => a + b + GAP, 0);
+          v.n.y = minY + rowH.slice(0, r).reduce((a, b) => a + b + GAP, 0);
+        });
+        break;
+      }
+    }
+    for (const v of list) {
+      this.place(v);
+      const c = this.nodeCenter(v.n);
+      v.n.frameId = this.frameAt(c.x, c.y)?.id ?? null;
+    }
+    this.drawLinks();
+    this.anno.updateAnchors();
+    this.drawMini();
+    store.commit('graph');
+    this.placeArrangeBar();
+  }
+
+  /** The floating bar above a multi-selection. */
+  private placeArrangeBar = rafThrottle(() => {
+    const list = this.selNodes();
+    const show = list.length > 1 && !this.anno.active && !this.editing;
+    this.arrangeBar.style.display = show ? '' : 'none';
+    if (!show) return;
+    const minX = Math.min(...list.map((v) => v.n.x)), minY = Math.min(...list.map((v) => v.n.y));
+    const maxX = Math.max(...list.map((v) => v.n.x + v.bw));
+    const { x, y, z } = this.view;
+    const bw = this.arrangeBar.offsetWidth, bh = this.arrangeBar.offsetHeight;
+    const left = ((minX + maxX) / 2) * z + x - bw / 2;
+    const top = minY * z + y - bh - 16;
+    this.arrangeBar.style.left = clamp(left, 8, this.el.clientWidth - bw - 8) + 'px';
+    this.arrangeBar.style.top = clamp(top, 56, this.el.clientHeight - bh - 8) + 'px';
+    this.arrangeCount.textContent = `${list.length} selected`;
+  });
+
+  private buildArrangeBar(): HTMLElement {
+    const btn = (op: ArrangeOp, title: string) => {
+      const b = h('button', { class: 'ab', title, onclick: () => this.arrange(op) });
+      b.innerHTML = `<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4">${ARRANGE_ICONS[op]}</svg>`;
+      return b;
+    };
+    this.arrangeCount = h('span', { class: 'chip' });
+    const bar = h('div', { class: 'arrange-bar cv-ui', style: { display: 'none' } },
+      h('span', { class: 'lbl' }, 'Align'),
+      btn('left', 'Align left edges'), btn('hcenter', 'Align centres (vertical line)'), btn('right', 'Align right edges'),
+      btn('top', 'Align top edges'), btn('vcenter', 'Align middles (horizontal line)'), btn('bottom', 'Align bottom edges'),
+      h('span', { class: 'ab-sep' }),
+      h('span', { class: 'lbl' }, 'Space'),
+      btn('hspace', 'Even spacing across'), btn('vspace', 'Even spacing down'),
+      h('span', { class: 'ab-sep' }),
+      h('span', { class: 'lbl' }, 'Tidy'),
+      btn('row', 'Tidy into a row'), btn('column', 'Tidy into a column'), btn('grid', 'Tidy into a grid'),
+      h('span', { class: 'ab-sep' }),
+      this.arrangeCount,
+    );
+    return bar;
+  }
+
+  /** Frame title dot: preset colours plus a custom one. */
+  private frameColor(f: GFrame, anchor: HTMLElement) {
+    closeMenu();
+    document.querySelector('.frame-colors')?.remove();
+    const set = (c: string, cp: boolean) => {
+      if (cp) store.checkpoint();
+      f.color = c;
+      const el = this.fvs.get(f.id);
+      if (el) this.styleFrame(el, f);
+      store.commit('graph');
+    };
+    const pop = h('div', { class: 'menu frame-colors' });
+    const row = h('div', { class: 'menu-swatches' },
+      ...PALETTE.map((c) => h('button', { class: 'sw' + (c === f.color ? ' on' : ''), style: { background: c }, onclick: () => { set(c, true); close(); } })));
+    let first = true;
+    const custom: HTMLElement = h('button', {
+      class: 'sw rainbow', title: 'Custom colour',
+      onclick: () => colorPopover(custom, /^#[0-9a-f]{6}$/i.test(f.color) ? f.color : '#ffffff', (c) => { set(c, first); first = false; }),
+    }, '+');
+    row.append(custom);
+    pop.append(row);
+    document.body.append(pop);
+    const a = anchor.getBoundingClientRect(), r = pop.getBoundingClientRect();
+    pop.style.left = clamp(a.left - 8, 8, innerWidth - r.width - 8) + 'px';
+    pop.style.top = (a.top - r.height - 8 > 8 ? a.top - r.height - 8 : a.bottom + 8) + 'px';
+    const off = (e: Event) => { const t = e.target as HTMLElement; if (!pop.contains(t) && !t.closest('.cp-pop')) close(); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape' && !document.querySelector('.cp-pop')) { e.stopPropagation(); close(); } };
+    function close() {
+      pop.remove();
+      window.removeEventListener('pointerdown', off, true);
+      window.removeEventListener('keydown', esc, true);
+    }
+    setTimeout(() => { window.addEventListener('pointerdown', off, true); window.addEventListener('keydown', esc, true); });
+  }
+
   /** Keyboard shortcuts. Returns true when handled. */
   onKey(e: KeyboardEvent): boolean {
     if (this.editing) {
@@ -1864,31 +2039,35 @@ export class CanvasView {
     if (e.key === ' ') { this.spaceDown = false; this.el.classList.remove('space'); }
   }
 
-  private zoomKey(k: number) {
-    const r = this.el.getBoundingClientRect();
-    this.zoomAt(r.left + r.width / 2, r.top + r.height / 2, this.view.z * k);
-  }
-
-  /** Pan so the node for this source/strip sits in the strip of canvas left visible above the drawer. */
-  revealFor(sourceId: string, stripId: string | undefined, coveredPx: number) {
-    const nv = [...this.nvs.values()].find((v) => (stripId && v.n.stripId === stripId) || (v.n.kind === 'source' && v.n.sourceId === sourceId))
-      ?? [...this.nvs.values()].find((v) => v.n.sourceId === sourceId);
+  /**
+   * Previous / Next: pan (never zoom) so the node playing sits in the middle of the canvas left visible
+   * above the editor. A node inside a group we're not in: its group (or whatever holds it here) instead.
+   */
+  centerOn(sourceId: string, stripId: string | undefined, coveredPx: number) {
+    let n = videoNodeFor(sourceId, stripId);
+    while (n && !this.nvs.has(n.id) && n.parent) n = store.node(n.parent);
+    const nv = n && this.nvs.get(n.id);
     if (!nv) return;
     this.sel = new Set([nv.n.id]);
     this.refreshSel();
     const W = this.el.clientWidth;
     const H = Math.max(120, this.el.clientHeight - coveredPx);
-    const z = clamp(Math.min(this.view.z, (H - 90) / nv.bh, (W * 0.5) / nv.bw), 0.08, 1.2);
-    const target = { x: W / 2 - (nv.n.x + nv.bw / 2) * z, y: (H + 30) / 2 - (nv.n.y + nv.bh / 2) * z, z };
-    const from = { ...this.view };
+    const z = this.view.z;
+    const tx = W / 2 - (nv.n.x + nv.bw / 2) * z, ty = H / 2 - (nv.n.y + nv.bh / 2) * z;
+    const from = { x: this.view.x, y: this.view.y };
     const t0 = performance.now();
     const step = (t: number) => {
-      const k = Math.min(1, (t - t0) / 260);
-      const e = 1 - Math.pow(1 - k, 3);
-      this.view = { x: from.x + (target.x - from.x) * e, y: from.y + (target.y - from.y) * e, z: from.z + (target.z - from.z) * e };
+      const k = Math.min(1, (t - t0) / 320);
+      const ease = 1 - Math.pow(1 - k, 3);
+      this.view = { x: from.x + (tx - from.x) * ease, y: from.y + (ty - from.y) * ease, z };
       this.applyView();
       if (k < 1) requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
+  }
+
+  private zoomKey(k: number) {
+    const r = this.el.getBoundingClientRect();
+    this.zoomAt(r.left + r.width / 2, r.top + r.height / 2, this.view.z * k);
   }
 }
