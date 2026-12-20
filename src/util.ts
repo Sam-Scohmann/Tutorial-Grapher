@@ -154,7 +154,9 @@ export function rafThrottle<A extends unknown[]>(fn: (...a: A) => void): (...a: 
 export function isTyping(e: Event): boolean {
   const t = e.target as HTMLElement | null;
   if (!t) return false;
-  return t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT';
+  // a focused drop-down only needs the keys that drive it; shortcuts like [ ] still work
+  if (t.tagName === 'SELECT') return !(e instanceof KeyboardEvent) || ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', ' ', 'Home', 'End', 'PageUp', 'PageDown', 'Tab'].includes(e.key);
+  return t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA';
 }
 
 export function basename(p: string): string {

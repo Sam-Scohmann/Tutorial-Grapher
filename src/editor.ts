@@ -129,7 +129,9 @@ export class MarkerEditor {
     this.playBtn = h('button', { class: 'ib on', title: 'Play / pause (Space)', onclick: () => this.togglePlay() }, icon('play', 14));
     this.muteBtn = h('button', { class: 'ib', title: 'Mute', onclick: () => { this.video.muted = !this.video.muted; this.syncMute(); } }, icon('speaker', 15));
     this.timeLabel = h('span', { class: 'mono tl-time' });
-    this.speedSel = h('select', { class: 'speed', onchange: () => { this.video.playbackRate = +this.speedSel.value; } },
+    // the chosen speed sticks across videos (a new src resets playbackRate, defaultPlaybackRate survives),
+    // and the list gives focus back so [ ] Space keep working
+    this.speedSel = h('select', { class: 'speed', onchange: () => { this.applySpeed(); this.speedSel.blur(); } },
       ...['0.5', '0.75', '1', '1.5', '2'].map((v) => h('option', { value: v, selected: v === '1' }, v + '×')));
     const kb = (k: string, label: string, fn: () => void, cls = '') =>
       h('button', { class: `btn sm ${cls}`, onclick: fn }, h('span', { class: 'kbd' }, k), label);
@@ -186,7 +188,12 @@ export class MarkerEditor {
     try { const hgt = localStorage.getItem('tg.drawerH'); if (hgt) this.el.style.height = hgt; } catch { /* ignore */ }
     grip.addEventListener('pointerdown', (e) => this.resizeDrawer(e));
 
-    this.video.addEventListener('loadedmetadata', () => this.onMeta());
+    this.video.addEventListener('loadedmetadata', () => { this.applySpeed(); this.onMeta(); });
+    // a clicked button mustn't keep focus: Space / [ ] are the editor's, not the last button's
+    this.el.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest('button');
+      if (b && !b.closest('.rt, .nt-body')) b.blur();
+    });
     this.video.addEventListener('error', () => this.onVideoError());
     this.video.addEventListener('play', () => this.syncPlay());
     this.video.addEventListener('pause', () => { this.syncPlay(); this.wake(); });
@@ -397,6 +404,11 @@ export class MarkerEditor {
   }
   private syncMute() {
     this.muteBtn.replaceChildren(icon(this.video.muted ? 'mute' : 'speaker', 15));
+  }
+  private applySpeed() {
+    const r = +this.speedSel.value || 1;
+    this.video.defaultPlaybackRate = r;
+    this.video.playbackRate = r;
   }
   private seek(t: number) {
     this.video.currentTime = clamp(t, 0, this.D);
