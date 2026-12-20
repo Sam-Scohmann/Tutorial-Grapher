@@ -90,7 +90,13 @@ export class MarkerEditor {
   private selInfo: string | null = null;
   private t0 = 0;
   private pps = 10;
-  private loopStrip = false;
+  /** What's looping: a strip or one note (resolved each frame, so edits move the loop with them). */
+  private loop: { kind: 'strip' | 'info'; id: string } | null = null;
+  // marker sidebar (no strip selected): cards by id, for live highlighting
+  private mkEls = new Map<string, HTMLElement>();
+  private ntEls = new Map<string, HTMLElement>();
+  private liveKey = '';
+  private showKeys = false;
   private pendingIn: number | null = null;
   private raf = 0;
   private fitted = false;
@@ -154,7 +160,7 @@ export class MarkerEditor {
     this.insp = h('div', { class: 'insp' });
 
     this.renderBtn = h('button', { class: 'btn pri sm', onclick: () => this.render() }, icon('render', 13, 1.7), 'Render');
-    this.loopBtn = h('button', { class: 'btn sm', title: 'Loop the selected strip (L)', onclick: () => this.setLoop(!this.loopStrip) }, icon('loop', 14), 'Loop strip');
+    this.loopBtn = h('button', { class: 'btn sm', title: 'Loop the selected strip (L)', onclick: () => this.setLoop(!this.loopingStrip()) }, icon('loop', 14), 'Loop strip');
     this.head = h('div', { class: 'dr-title' });
     const grip = h('div', { class: 'dr-grip' });
     try { this.autoNext = localStorage.getItem('tg.autoNext') === 'on'; } catch { /* storage unavailable */ }
@@ -395,8 +401,33 @@ export class MarkerEditor {
     this.frame();
   }
   private setLoop(on: boolean) {
-    this.loopStrip = on;
-    this.loopBtn.classList.toggle('on', on);
+    const s = this.strip();
+    this.setLoopTarget(on && s ? { kind: 'strip', id: s.id } : null);
+  }
+  private loopingStrip(): boolean { return this.loop?.kind === 'strip' && this.loop.id === this.selStrip; }
+  /** Loop a strip or a note (null = stop looping); seeks into it if the playhead is outside. */
+  private setLoopTarget(t: { kind: 'strip' | 'info'; id: string } | null) {
+    this.loop = t;
+    const r = this.loopRange();
+    if (r) { const now = this.video.currentTime; if (now < r.start || now >= r.end) this.seek(r.start); }
+    this.loopBtn.classList.toggle('on', this.loopingStrip());
+    for (const [id, el] of this.mkEls) el.querySelector('.mk-loop')?.classList.toggle('on', t?.kind === 'strip' && t.id === id);
+    for (const [id, el] of this.ntEls) el.querySelector('.mk-loop')?.classList.toggle('on', t?.kind === 'info' && t.id === id);
+  }
+  private loopRange(): { start: number; end: number } | null {
+    const l = this.loop;
+    if (!l) return null;
+    if (l.kind === 'strip') { const s = store.strip(l.id); return s ? { start: s.start, end: s.end } : null; }
+    for (const s of this.strips()) { const i = s.infos.find((x) => x.id === l.id); if (i) return { start: i.start, end: i.end }; }
+    return null;
+  }
+  /** Double-click a marker or note: play from there. */
+  private playFrom(t: number) {
+    // playing somewhere else ends a loop it isn't part of
+    const r = this.loopRange();
+    if (r && (t < r.start || t >= r.end)) this.setLoopTarget(null);
+    this.seek(t);
+    this.video.play().catch(() => {});
   }
 
   /** Per-frame: playhead, time label, strip looping, auto-scroll. */
@@ -406,12 +437,14 @@ export class MarkerEditor {
     // watching a clip: it ends at its strip's end
     const nav = this.navNode ? store.node(this.navNode) : undefined;
     const clip = nav?.kind === 'clip' ? store.strip(nav.stripId) : undefined;
-    if (clip && !this.loopStrip && !this.video.paused && this.lastT < clip.end && t >= clip.end) {
+    if (clip && !this.loop && !this.video.paused && this.lastT < clip.end && t >= clip.end) {
       this.video.pause();
       this.reachedEnd();
     }
     this.lastT = t;
-    if (this.loopStrip && s && !this.video.paused && (t >= s.end || t < s.start - 0.25)) this.video.currentTime = s.start;
+    const lr = this.loopRange();
+    if (lr && !this.video.paused && (t >= lr.end || t < lr.start - 0.25)) this.video.currentTime = lr.start;
+    this.updateLive(t);
     const W = this.area.clientWidth;
     const x = (t - this.t0) * this.pps;
     if (!this.video.paused && (x > W - 20 || x < 0)) {
@@ -665,6 +698,7 @@ export class MarkerEditor {
 
   private renderTimeline() {
     if (!this.src) return;
+    this.liveKey = ''; // re-apply live highlighting to the rebuilt tracks
     const W = this.area.clientWidth;
     this.drawRuler(W);
     const sel = this.selStrip;
@@ -996,21 +1030,10 @@ export class MarkerEditor {
     this.editorCleanup?.();
     this.editorCleanup = null;
     const s = this.strip();
-    if (!s) {
-      const n = this.strips().length;
-      this.insp.replaceChildren(
-        h('div', { class: 'insp-sec' },
-          h('span', { class: 'lbl' }, n ? `${n} strip${n > 1 ? 's' : ''} on this video` : 'No strips yet'),
-          h('div', { class: 'insp-help' }, 'Draw a range on the strips track, or use the keys below. Each strip becomes a looping clip node on the canvas.'),
-        ),
-        h('div', { class: 'keys' }, ...[
-          ['Space', 'Play / pause'], ['← →', 'Step a frame · Shift: 1 s'], ['I / O', 'Mark in / out → strip'],
-          ['M', 'Strip at playhead'], ['C', 'Toggle crop box'], ['N', 'Add info note'], ['S', 'Cropped still → image'], ['Z', 'Zoom video (Ctrl+wheel)'], ['L', 'Loop selected strip'],
-          ['Del', 'Delete selection'], ['Esc', 'Close editor'],
-        ].map(([k, d]) => h('div', { class: 'key-row' }, h('span', { class: 'kbd' }, k), h('span', null, d)))),
-      );
-      return;
-    }
+    this.mkEls.clear();
+    this.ntEls.clear();
+    this.liveKey = '';
+    if (!s) { this.renderMarkers(); return; }
 
     const label = h('input', { class: 'field label-input', value: s.label, placeholder: 'Name this strip', spellcheck: false });
     label.addEventListener('focus', () => store.checkpoint());
@@ -1054,6 +1077,7 @@ export class MarkerEditor {
     )));
 
     const kids: (HTMLElement | null)[] = [
+      h('button', { class: 'link-btn back-link', onclick: () => { this.selStrip = null; this.selInfo = null; this.refreshAll(); } }, '← All markers'),
       h('div', { class: 'insp-sec' },
         h('span', { class: 'lbl' }, 'Strip'),
         label,
@@ -1092,6 +1116,91 @@ export class MarkerEditor {
     }
     kids.push(h('div', { class: 'grow' }), h('button', { class: 'btn ghost danger sm del-strip', onclick: () => { this.selInfo = null; this.deleteSelected(); } }, icon('trash', 13, 1.6), 'Delete strip'));
     this.insp.replaceChildren(...(kids.filter(Boolean) as HTMLElement[]));
+  }
+
+  /** Every marker with its notes; notes edit in place, double-click plays, loop buttons loop. */
+  private renderMarkers() {
+    const strips = [...this.strips()].sort((a, b) => a.start - b.start);
+    const keys = h('div', { class: 'keys' }, ...[
+      ['Space', 'Play / pause'], ['← →', 'Step a frame · Shift: 1 s'], ['I / O', 'Mark in / out → strip'],
+      ['M', 'Strip at playhead'], ['C', 'Toggle crop box'], ['N', 'Add info note'], ['S', 'Cropped still → image'], ['Z', 'Zoom video (Ctrl+wheel)'], ['L', 'Loop selected strip'],
+      ['[ ]', 'Previous / next linked video'], ['`', 'Fullscreen'], ['Del', 'Delete selection'], ['Esc', 'Close editor'],
+    ].map(([k, d]) => h('div', { class: 'key-row' }, h('span', { class: 'kbd' }, k), h('span', null, d))));
+    const keysBtn = h('button', { class: 'kbd keys-btn' + (this.showKeys ? ' on' : ''), title: 'Keyboard shortcuts', onclick: () => { this.showKeys = !this.showKeys; this.renderInspector(); } }, '?');
+    const head = h('div', { class: 'insp-row' },
+      h('span', { class: 'lbl grow' }, strips.length ? `Markers · ${strips.length}` : 'No markers yet'),
+      strips.length ? h('span', { class: 'chip mk-follow' }, 'following playback') : null,
+      keysBtn);
+    if (!strips.length) {
+      this.insp.replaceChildren(head,
+        h('div', { class: 'insp-help' }, 'Draw a range on the strips track, or press I / O or M. Each strip becomes a looping clip node on the canvas, and shows up here with its notes.'),
+        ...(this.showKeys ? [keys] : []));
+      return;
+    }
+    const loopBtn = (kind: 'strip' | 'info', id: string) => {
+      const on = this.loop?.kind === kind && this.loop.id === id;
+      return h('button', {
+        class: 'mk-loop' + (on ? ' on' : ''), title: kind === 'strip' ? 'Loop this marker' : 'Loop this note',
+        onclick: (e: Event) => { e.stopPropagation(); const cur = this.loop?.kind === kind && this.loop.id === id; this.setLoopTarget(cur ? null : { kind, id }); if (!cur) this.video.play().catch(() => {}); },
+      }, icon('loop', 13, 1.7));
+    };
+    const cleanups: (() => void)[] = [];
+    const list = h('div', { class: 'mk-list' }, ...strips.map((st) => {
+      const notes = [...st.infos].sort((a, b) => a.start - b.start).map((info) => {
+        const body = h('div', { class: 'nt-body', html: info.html });
+        let cp = false;
+        cleanups.push(makeEditable(body, (html) => {
+          if (!cp) { store.checkpoint(); cp = true; }
+          info.html = html;
+          store.touch();
+          const chip = this.infosRow.querySelector(`[data-id="${info.id}"] span`);
+          if (chip) chip.textContent = textOf(html) || 'Note';
+          this.emitSoon();
+        }));
+        body.addEventListener('blur', () => { cp = false; });
+        body.dataset.ph = 'Write a note…';
+        const row = h('div', { class: 'nt', title: 'Double-click to play from here' },
+          h('span', { class: 'chip nt-t' }, fmt(info.start)), body, loopBtn('info', info.id));
+        row.addEventListener('dblclick', (e) => { if (!(e.target as HTMLElement).closest('.mk-loop')) this.playFrom(info.start); });
+        this.ntEls.set(info.id, row);
+        return row;
+      });
+      const card = h('div', { class: 'mk', style: { '--c': st.color } as any },
+        h('div', { class: 'mk-hd', title: 'Double-click to play from here' },
+          h('span', { class: 'mk-dot' }),
+          h('span', { class: 'mk-nm' }, st.label || 'Untitled strip'),
+          h('span', { class: 'chip mk-t' }, `${fmt(st.start)}–${fmt(st.end)}`),
+          loopBtn('strip', st.id),
+          h('button', { class: 'mk-edit', title: 'Strip settings: name, colour, crop', onclick: (e: Event) => { e.stopPropagation(); this.selStrip = st.id; this.selInfo = null; this.refreshAll(); } }, icon('edit', 13, 1.6))),
+        ...notes,
+        h('button', { class: 'link-btn mk-add', onclick: () => { this.selStrip = st.id; this.seek(clamp(this.video.currentTime, st.start, st.end - 0.1)); this.addInfo(); } }, '+ Note at playhead'),
+      );
+      card.querySelector('.mk-hd')!.addEventListener('dblclick', (e) => { if (!(e.target as HTMLElement).closest('button')) this.playFrom(st.start); });
+      this.mkEls.set(st.id, card);
+      return card;
+    }));
+    this.editorCleanup = () => cleanups.forEach((f) => f());
+    this.insp.replaceChildren(head, list, ...(this.showKeys ? [keys] : []));
+    this.updateLive(this.video.currentTime, true);
+  }
+
+  /** While playing, the marker (and note) under the playhead stand out; everything else fades. */
+  private updateLive(t: number, force = false) {
+    const playing = !this.video.paused;
+    let live: Strip | undefined;
+    for (const st of this.strips()) if (t >= st.start && t < st.end && (!live || st.start >= live.start)) live = st;
+    const note = live?.infos.find((i) => t >= i.start && t < i.end);
+    const key = `${playing}|${live?.id ?? ''}|${note?.id ?? ''}`;
+    if (key === this.liveKey && !force) return;
+    this.liveKey = key;
+    const follow = playing && !!live;
+    this.insp.querySelector('.mk-list')?.classList.toggle('following', follow);
+    for (const [id, el] of this.mkEls) el.classList.toggle('live', id === live?.id);
+    for (const [id, el] of this.ntEls) el.classList.toggle('live', id === note?.id);
+    this.stripsRow.classList.toggle('following', follow);
+    this.stripsRow.querySelectorAll<HTMLElement>('.st').forEach((el) => el.classList.toggle('live', el.dataset.id === live?.id));
+    this.infosRow.classList.toggle('following', follow && !!note);
+    this.infosRow.querySelectorAll<HTMLElement>('.st.info').forEach((el) => el.classList.toggle('live', el.dataset.id === note?.id));
   }
 
   // ───────────────────────── keys ─────────────────────────
@@ -1133,7 +1242,7 @@ export class MarkerEditor {
       case 'n': this.addInfo(); return true;
       case 's': this.toggleStill(); return true;
       case 'z': this.setZoomMode(!this.zoomMode); return true;
-      case 'l': this.setLoop(!this.loopStrip); return true;
+      case 'l': this.setLoop(!this.loopingStrip()); return true;
       case '=': case '+': this.zoomTimeline(1.4); return true;
       case '-': this.zoomTimeline(1 / 1.4); return true;
       case '0': this.fitTimeline(); this.renderTimeline(); return true;

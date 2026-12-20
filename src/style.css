@@ -703,3 +703,37 @@ body.drag-over .canvas::after { content: 'Drop to add to the canvas'; position: 
 .drawer.fs.idle .dr-head, .drawer.fs.idle .transport, .drawer.fs.idle .timeline { opacity: 0; pointer-events: none; }
 .drawer.fs.idle .subline { bottom: 48px; }
 .drawer.fs .fs-btn.on { background: var(--tx); color: var(--bg); border-color: var(--tx); }
+
+/* ── marker sidebar ── */
+.keys-btn { cursor: pointer; }
+.keys-btn.on { background: var(--tx); color: var(--bg); }
+.mk-follow { opacity: 0; transition: opacity .2s; }
+.insp:has(.mk-list.following) .mk-follow { opacity: 1; }
+.back-link { align-self: flex-start; margin-bottom: -6px; }
+.mk-list { display: flex; flex-direction: column; gap: 10px; padding: 2px 4px 2px 0; }
+.mk { border-radius: 10px; background: var(--p3); border: 1px solid var(--ln2); padding: 9px 10px 8px; display: flex; flex-direction: column; gap: 6px; transform-origin: center left; transition: opacity .3s, transform .3s cubic-bezier(.2, .8, .2, 1), border-color .3s, box-shadow .3s, background .3s; }
+.mk-hd { display: flex; align-items: center; gap: 8px; cursor: pointer; min-width: 0; }
+.mk-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--c); flex: none; transition: transform .3s; }
+.mk-nm { flex: 1; min-width: 0; font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: font-size .3s; }
+.mk-loop, .mk-edit { width: 24px; height: 24px; flex: none; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--dim); }
+.mk-loop:hover, .mk-edit:hover { background: var(--p4); color: var(--tx); }
+.mk-loop.on { background: var(--c, var(--tx)); color: var(--bg); }
+.nt { display: flex; align-items: flex-start; gap: 8px; padding: 6px 6px 6px 8px; border-radius: 7px; background: #0f0f11; border: 1px solid var(--ln); cursor: pointer; transition: opacity .3s, background .3s, border-color .3s, box-shadow .3s; }
+.nt-t { flex: none; margin-top: 1px; transition: background .3s, color .3s; }
+.nt-body { flex: 1; min-width: 0; color: var(--tx3); font-size: 12px; line-height: 1.5; outline: none; cursor: text; word-break: break-word; }
+.nt-body:focus { color: var(--tx); }
+.nt-body:empty::before { content: attr(data-ph); color: var(--dim2); }
+.nt-body h1 { font-size: 14px; margin: 0 0 2px; } .nt-body h2 { font-size: 13px; margin: 0 0 2px; } .nt-body p { margin: 0; }
+.nt .mk-loop { width: 22px; height: 22px; margin-top: -2px; }
+.mk-add { align-self: flex-start; padding: 2px 0; }
+/* playing: the live marker and note take over, the rest fade almost away */
+.mk-list.following .mk:not(.live) { opacity: .12; }
+.mk.live { transform: scale(1.04); border-color: var(--c); background: color-mix(in srgb, var(--c) 7%, var(--p3)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--c) 40%, transparent), 0 14px 40px #000a; }
+.mk.live .mk-nm { font-size: 13.5px; }
+.mk.live .mk-dot { transform: scale(1.15); }
+.mk-list.following .mk.live .nt:not(.live) { opacity: .45; }
+.nt.live { background: var(--bg1); border-color: var(--c); box-shadow: inset 3px 0 0 var(--c); }
+.nt.live .nt-body { color: var(--tx); }
+.nt.live .nt-t { background: var(--c); color: var(--bg); }
+.trk .st { transition: opacity .3s; }
+.trk.following .st:not(.live) { opacity: .15; }
