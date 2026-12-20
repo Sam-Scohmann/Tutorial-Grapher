@@ -77,6 +77,8 @@ export interface Doc {
   chapter?: string;
   cover?: string;
   coverFailed?: boolean;
+  /** Cover generator version the cover (or failure) came from. */
+  coverV?: number;
   aspect?: number;
   pages?: number;
   progress?: { page?: number; cfi?: string; pct?: number };

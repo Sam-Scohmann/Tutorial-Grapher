@@ -8,11 +8,19 @@ import { canvasToBlob, lazy, type DocLocation, type DocView, type Snip } from '.
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
 const CSS = 96 / 72; // PDF points → CSS px
+const PDFJS_ASSETS = new URL('pdfjs/', document.baseURI).href;
 
 interface Page { n: number; wrap: HTMLElement; canvas: HTMLCanvasElement; w: number; h: number; scale: number; task?: { cancel(): void } }
 
 export async function openPdf(path: string): Promise<PDFDocumentProxy> {
-  return pdfjs.getDocument({ url: fileUrl(path) }).promise;
+  return pdfjs.getDocument({
+    url: fileUrl(path),
+    // decoders for JPEG 2000 / JBIG2 images, CMaps, fonts and CMYK profiles (see vite.config.ts)
+    wasmUrl: PDFJS_ASSETS + 'wasm/',
+    cMapUrl: PDFJS_ASSETS + 'cmaps/',
+    standardFontDataUrl: PDFJS_ASSETS + 'standard_fonts/',
+    iccUrl: PDFJS_ASSETS + 'iccs/',
+  }).promise;
 }
 
 /** Render page 1 small, for shelf covers. */

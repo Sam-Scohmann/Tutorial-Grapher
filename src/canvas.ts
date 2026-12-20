@@ -1,5 +1,7 @@
+import { clampPanels, floatPanel } from './panels';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { api, fileUrl } from './api';
+import { exportNodes, type ImageOverlay } from './export';
 import { cueAt, cuesNow, subtitles } from './subs';
 import { canEscalate, ensureProxy, onProxyProgress, playPath } from './playback';
 import { ensureCover } from './reader/covers';
@@ -41,11 +43,15 @@ export class CanvasView {
   onOpenDoc: (ref: DocRef) => void = () => {};
   /** Set by the app: show / hide the reader (toolbar button, R). */
   onToggleReader: () => void = () => {};
+  /** Annotation mode turned on/off (the reader lets strokes through while tracing). */
+  onAnnotate: (on: boolean) => void = () => {};
   /** Set by the app: screen rect of the reader window, so snippets land beside it. */
   readerRect: () => DOMRect | null = () => null;
   private snipCount = 0;
 
   private world: HTMLElement;
+  /** Same transform as the world, stacked above the reader: holds annotations while tracing. */
+  private annoTop: HTMLElement;
   private svg: SVGSVGElement;
   private framesL: HTMLElement;
   private nodesL: HTMLElement;
@@ -101,7 +107,7 @@ export class CanvasView {
     );
     this.crumbs = h('div', { class: 'crumbs cv-ui' });
     this.groupBar = h('div', { class: 'group-bar cv-ui' });
-    this.mini = h('canvas', { class: 'minimap cv-ui', width: 380, height: 232 });
+    this.mini = h('canvas', { class: 'minimap', width: 380, height: 232 });
     const hint = h('div', { class: 'cv-hint' },
       h('span', null, 'Drop videos or a tutorial folder anywhere'),
       h('span', null, 'Double-click · text note'),
@@ -117,7 +123,13 @@ export class CanvasView {
       ),
     );
 
-    this.el = h('div', { class: 'canvas', tabindex: -1 }, this.world, this.empty, this.marquee, toolbar, this.crumbs, this.groupBar, this.mini, hint);
+    const miniWrap = h('div', { class: 'minimap-wrap cv-ui' }, this.mini);
+    this.annoTop = h('div', { class: 'anno-top' });
+    this.el = h('div', { class: 'canvas', tabindex: -1 }, this.world, this.empty, this.marquee, toolbar, this.crumbs, this.groupBar, miniWrap, hint, this.annoTop);
+    floatPanel(toolbar, 'toolbar');
+    floatPanel(this.crumbs, 'crumbs');
+    floatPanel(this.groupBar, 'groupBar');
+    floatPanel(miniWrap, 'minimap');
 
     this.ro = new ResizeObserver((entries) => {
       let any = false;
@@ -138,6 +150,7 @@ export class CanvasView {
     this.anno = new Annotator({
       el: this.el,
       world: this.world,
+      top: this.annoTop,
       view: () => this.view,
       scope: () => this.scope,
       toWorld: (cx, cy) => this.toWorld(cx, cy),
@@ -150,7 +163,7 @@ export class CanvasView {
         return null;
       },
       node: (id) => this.nvs.get(id)?.n ?? null,
-      onMode: (on) => this.annoBtn?.classList.toggle('on', on),
+      onMode: (on) => { this.annoBtn?.classList.toggle('on', on); this.onAnnotate(on); },
     });
 
     this.el.addEventListener('pointerdown', this.onDown);
@@ -158,7 +171,7 @@ export class CanvasView {
     this.el.addEventListener('wheel', this.onWheel, { passive: false });
     this.el.addEventListener('contextmenu', (e) => e.preventDefault());
     this.mini.addEventListener('pointerdown', this.onMini);
-    new ResizeObserver(() => this.applyView()).observe(this.el);
+    new ResizeObserver(() => { this.applyView(); clampPanels(); }).observe(this.el);
 
     onProxyProgress((path, audio, pct) => {
       if (audio) return;
@@ -427,7 +440,7 @@ export class CanvasView {
           ref.page ? h('span', { class: 'chip' }, `p. ${ref.page}`) : null) : null));
     } else if (n.kind === 'doc') {
       const d = this.p.docs?.[n.docId!];
-      if (d && !d.cover && !d.coverFailed) ensureCover(d);
+      if (d) ensureCover(d);
       if (d?.aspect && Math.abs((n.aspect ?? 0) - d.aspect) > 0.01) { n.aspect = d.aspect; n.h = n.w / d.aspect; }
       const pct = d?.progress?.pct ?? (d?.progress?.page && d.pages ? d.progress.page / d.pages : 0);
       const where = d?.progress?.page ? `p. ${d.progress.page}${d.pages ? ' / ' + d.pages : ''}` : d?.progress?.pct ? `${Math.round(d.progress.pct * 100)}%` : d?.pages ? `${d.pages} pages` : 'unread';
@@ -692,6 +705,7 @@ export class CanvasView {
   private applyView = () => {
     const { x, y, z } = this.view;
     this.world.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${z})`;
+    this.annoTop.style.transform = this.world.style.transform;
     let g = GRID * z;
     while (g < 10) g *= 4;
     this.el.style.backgroundSize = `${g}px ${g}px`;
@@ -891,7 +905,7 @@ export class CanvasView {
         this.applyView();
       }, (ev, moved) => {
         this.el.classList.remove('panning');
-        if (!moved && e.button === 2) this.openContext(ev);
+        if (!moved && e.button === 2) this.openContext(e, ev);
       }, e.button === 2 ? 10 : 3);
       return;
     }
@@ -1093,7 +1107,7 @@ export class CanvasView {
       else if (n.kind === 'clip') this.onEditMarkers(n.sourceId!, n.stripId);
       else if (n.kind === 'image') { if (n.docRef) this.onOpenDoc(n.docRef); else if (n.sourceId) this.onEditMarkers(n.sourceId); }
       else if (n.kind === 'doc') { const d = this.p.docs?.[n.docId!]; if (d) this.onOpenDoc(this.refFor(d)); }
-      else if (n.sourceId && this.hasGroup(n.sourceId)) this.enter(n.id);
+      // every video opens in the editor (seek bar, subtitles…); groups are entered with Enter or the Enter button
       else if (n.sourceId) this.onEditMarkers(n.sourceId);
       return;
     }
@@ -1330,6 +1344,9 @@ export class CanvasView {
   /** Reflect the reader's open/closed state on the toolbar button. */
   setReaderOpen(on: boolean) { this.readerBtn.classList.toggle('on', on); }
 
+  /** Reader is see-through: draw annotations above it. */
+  setTrace(on: boolean) { this.anno.lift(on); }
+
   /** A reader screenshot: drop it on the visible canvas, beside the reader window. */
   addSnippet(path: string, w: number, hgt: number, ref: DocRef) {
     const p = this.p;
@@ -1486,8 +1503,9 @@ export class CanvasView {
     store.touch();
   }
 
-  private openContext(e: PointerEvent) {
-    const t = e.target as HTMLElement;
+  /** `down` = the press (its target is what was clicked), `e` = the release (menu position). */
+  private openContext(down: PointerEvent, e: PointerEvent) {
+    const t = down.target as HTMLElement;
     const nodeEl = t.closest<HTMLElement>('.node');
     const frameEl = t.closest<HTMLElement>('.frame');
     const linkG = t.closest('[data-link]');
@@ -1520,6 +1538,7 @@ export class CanvasView {
       }
       if (n.kind === 'source' || n.kind === 'clip') items.push({ label: n.loop ? 'Stop looping' : 'Keep looping', icon: 'loop', kbd: 'P', act: () => this.toggleLoop([...this.sel]) });
       if (this.sel.size > 1) items.push({ label: 'Frame selection', icon: 'frame', kbd: 'F', act: () => this.frameSelection() });
+      items.push({ label: this.sel.size > 1 ? `Save ${this.sel.size} items…` : n.kind === 'clip' ? 'Save clip…' : n.kind === 'source' ? 'Save video…' : n.kind === 'text' ? 'Save as text…' : 'Save…', icon: 'save', kbd: 'Ctrl+Shift+S', act: () => this.exportSelection(true) });
       if (n.frameId) items.push({ label: 'Remove from frame', act: () => { store.checkpoint(); n.frameId = null; store.commit('graph'); } });
       items.push('-', { label: n.kind === 'clip' ? 'Remove from canvas' : 'Delete', icon: 'trash', kbd: 'Del', danger: true, act: () => this.deleteSelection() });
     } else if (frameEl) {
@@ -1528,6 +1547,7 @@ export class CanvasView {
       this.refreshSel();
       items.push(
         { label: 'Rename', icon: 'edit', act: () => this.renameFrame(f) },
+        { label: 'Save contents…', icon: 'save', kbd: 'Ctrl+Shift+S', act: () => this.exportSelection(true) },
         { swatches: true, current: f.color, pick: (c) => { store.checkpoint(); f.color = c; this.styleFrame(frameEl, f); store.commit('graph'); } },
         '-',
         { label: 'Delete frame (keep contents)', icon: 'trash', danger: true, act: () => this.deleteSelection() },
@@ -1549,6 +1569,7 @@ export class CanvasView {
         '-',
         { label: 'Fit all', icon: 'fit', kbd: 'Home', act: () => this.fit(true) },
       );
+      if (this.anno.hasStrokes()) items.push({ label: 'Save annotations as PNG…', icon: 'save', act: () => this.anno.exportPng() });
       if (this.scope) items.push({ label: 'Back to parent', icon: 'back', kbd: 'Esc', act: () => this.enter(store.node(this.scope)?.parent ?? null) });
     }
     contextMenu(e.clientX, e.clientY, items);
@@ -1591,6 +1612,31 @@ export class CanvasView {
     this.sel = new Set(created);
     this.refreshSel();
     requestAnimationFrame(() => this.fit(true));
+  }
+
+  /** Save what's selected: nodes (and the contents of selected frames), or annotations while annotating. `nodes` = from a node's menu. */
+  exportSelection(nodes = false) {
+    if (this.anno.active && !nodes) { this.anno.exportPng(); return; }
+    const ids = new Set<string>();
+    for (const id of this.sel) {
+      if (store.node(id)) ids.add(id);
+      else if (this.frame(id)) for (const n of this.p.graph.nodes) if (n.frameId === id && n.parent === this.scope) ids.add(n.id);
+    }
+    const list = this.p.graph.nodes.filter((n) => ids.has(n.id));
+    if (!list.length && this.anno.hasStrokes()) { this.anno.exportPng(); return; }
+    // images with strokes drawn over them can be saved with the strokes burned in
+    const overlays = new Map<string, ImageOverlay>();
+    for (const n of list) {
+      const img = n.kind === 'image' ? this.nvs.get(n.id)?.el.querySelector<HTMLImageElement>('.media img') : null;
+      if (!img?.naturalWidth) continue;
+      const r = img.getBoundingClientRect();
+      const a = this.toWorld(r.left, r.top), b = this.toWorld(r.right, r.bottom);
+      // not laid out (e.g. hidden at far zoom): the media box starts at the node's corner
+      const box = r.width >= 1 ? { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y } : { x: n.x, y: n.y, w: n.w, h: n.h };
+      const o = this.anno.overlay(box);
+      if (o) overlays.set(n.id, { ...o, w: img.naturalWidth, h: img.naturalHeight });
+    }
+    exportNodes(list, overlays);
   }
 
   /** Keyboard shortcuts. Returns true when handled. */

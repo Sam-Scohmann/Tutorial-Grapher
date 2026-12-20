@@ -83,6 +83,8 @@ const ICONS: Record<string, string> = {
   play: '<path d="M6 3.5l8.5 5.5L6 14.5z" fill="currentColor"/>',
   pause: '<rect x="4.5" y="3.5" width="3" height="11" rx="1" fill="currentColor"/><rect x="10.5" y="3.5" width="3" height="11" rx="1" fill="currentColor"/>',
   fit: '<path d="M3 7V3h4M11 3h4v4M15 11v4h-4M7 15H3v-4"/>',
+  layout: '<rect x="2.5" y="3" width="13" height="12" rx="2"/><path d="M2.5 7h13M7 7v8"/>',
+  opacity: '<circle cx="9" cy="9" r="6.5"/><path d="M9 2.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/>',
   gear: '<circle cx="9" cy="9" r="2.4"/><path d="M9 2.2v2.2M9 13.6v2.2M2.2 9h2.2M13.6 9h2.2M4.2 4.2l1.5 1.5M12.3 12.3l1.5 1.5M4.2 13.8l1.5-1.5M12.3 5.7l1.5-1.5"/>',
   min: '<path d="M4 9h10"/>',
   max: '<rect x="4.5" y="4.5" width="9" height="9"/>',
@@ -109,6 +111,7 @@ const ICONS: Record<string, string> = {
   lock: '<rect x="4" y="8" width="10" height="7" rx="1.2"/><path d="M6.2 8V5.8a2.8 2.8 0 0 1 5.6 0V8"/>',
   pencil: '<path d="M3.5 14.5l1-3.8 8-8 2.8 2.8-8 8z"/><path d="M11 4l2.8 2.8"/>',
   chevron: '<path d="M4.5 7l4.5 4.5L13.5 7"/>',
+  save: '<path d="M9 3v8.5M5.5 8L9 11.5 12.5 8M3.5 12.5v2h11v-2"/>',
   book: '<path d="M2.5 4c2.2-1.1 4.4-1.1 6.5.5 2.1-1.6 4.3-1.6 6.5-.5v10c-2.2-1.1-4.4-1.1-6.5.5-2.1-1.6-4.3-1.6-6.5-.5z"/><path d="M9 4.5v10"/>',
   snip: '<rect x="2.5" y="3.5" width="13" height="11" rx="1" stroke-dasharray="2.5 2"/>',
 };

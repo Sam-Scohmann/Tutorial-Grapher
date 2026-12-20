@@ -43,6 +43,15 @@ export const api = {
     invoke<{ path: string; width: number; height: number }>('extract_still', { projectId, src, time, crop, srcW, srcH }),
   saveAsset: (projectId: string, bytes: Uint8Array, ext: string) =>
     invoke<string>('save_asset', bytes, { headers: { 'x-project': projectId, 'x-ext': ext } }),
+  exportVideo: (a: { id: string; src: string; start: number; end: number; full: boolean; crop: Crop | null; srcW: number; srcH: number; srt: string | null; audio: boolean; dest: string }) =>
+    invoke<void>('export_video', a),
+  cancelExport: (id: string) => invoke<void>('cancel_export', { id }),
+  copyFile: (src: string, dest: string) => invoke<void>('copy_file', { src, dest }),
+  writeFile: (path: string, bytes: Uint8Array) => invoke<void>('write_file', bytes, { headers: { 'x-path': encodeURIComponent(path) } }),
+  composeImage: (base: string, overlayPng: Uint8Array, dest: string) =>
+    invoke<void>('compose_image', overlayPng, { headers: { 'x-base': encodeURIComponent(base), 'x-dest': encodeURIComponent(dest) } }),
+  /** First free name in `dir`: `name`, else `stem 002.ext`…; `always` = number from 001 even when `name` is free. */
+  freePath: (dir: string, name: string, always = false) => invoke<string>('free_path', { dir, name, always }),
 };
 
 const urlCache = new Map<string, string>();

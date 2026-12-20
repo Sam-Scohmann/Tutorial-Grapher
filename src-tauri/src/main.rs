@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod export;
 mod library;
 mod media;
 mod store;
@@ -25,6 +26,12 @@ fn main() {
             media::proxies_info,
             media::clear_proxies,
             media::capture_region,
+            export::export_video,
+            export::cancel_export,
+            export::copy_file,
+            export::write_file,
+            export::compose_image,
+            export::free_path,
             library::get_layout,
             library::set_layout,
             library::set_library_dir,

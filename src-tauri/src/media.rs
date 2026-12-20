@@ -27,7 +27,7 @@ pub fn ffmpeg_path() -> PathBuf {
     PathBuf::from("ffmpeg")
 }
 
-fn ffmpeg() -> Command {
+pub fn ffmpeg() -> Command {
     let mut c = Command::new(ffmpeg_path());
     c.stdin(Stdio::null());
     #[cfg(windows)]
@@ -460,7 +460,7 @@ static PROXY_LOCK_A: Mutex<()> = Mutex::new(());
 static EDITOR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EDITOR_PID: Mutex<Option<u32>> = Mutex::new(None);
 
-fn kill_pid(pid: u32) {
+pub fn kill_pid(pid: u32) {
     let mut c = Command::new("taskkill");
     c.args(["/F", "/T", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]

@@ -12,6 +12,7 @@ import { MarkerEditor } from './editor';
 import { LibraryView } from './library';
 import { onRenderState, renderState, queueRenders } from './render';
 import { store } from './store';
+import { onPanelsMoved, panelsMoved, resetPanels } from './panels';
 import { promptBox, toast } from './ui';
 import { openSettings } from './settings';
 import { h, icon, isTyping } from './util';
@@ -22,6 +23,8 @@ const win = getCurrentWindow();
 const crumbs = h('div', { class: 'tb-crumbs' });
 const renderPill = h('div', { class: 'render-pill' });
 const saveDot = h('span', { class: 'save-dot', title: 'All changes saved' });
+const layoutBtn = h('button', { class: 'ib layout-reset' + (panelsMoved() ? ' moved' : ''), title: 'Reset panel layout: put every panel back in its default place', onclick: () => resetPanels() }, icon('layout', 16));
+onPanelsMoved((moved) => layoutBtn.classList.toggle('moved', moved));
 const titlebar = h('div', { class: 'titlebar', 'data-tauri-drag-region': true },
   h('div', { class: 'tb-logo' }, icon('logo', 18, 1.2)),
   h('span', { class: 'tb-app' }, 'Tutorial Grapher'),
@@ -29,6 +32,7 @@ const titlebar = h('div', { class: 'titlebar', 'data-tauri-drag-region': true },
   h('div', { class: 'grow', 'data-tauri-drag-region': true }),
   renderPill,
   saveDot,
+  layoutBtn,
   h('button', { class: 'ib', title: 'Settings', onclick: () => showSettings() }, icon('gear', 16)),
   h('div', { class: 'wc' },
     h('button', { class: 'wc-btn', onclick: () => win.minimize() }, icon('min', 14, 1.2)),
@@ -48,6 +52,9 @@ const reader = new Reader(work);
 // reader ⇄ canvas
 canvas.onOpenDoc = (ref) => reader.open(ref, ref.page || ref.cfi ? { page: ref.page, cfi: ref.cfi } : undefined);
 canvas.onToggleReader = () => reader.toggle();
+// trace mode: strokes render above a see-through PDF, and pen input passes through it
+reader.onTrace = (on) => canvas.setTrace(on);
+canvas.onAnnotate = (on) => reader.setPassThrough(on);
 canvas.readerRect = () => (reader.isOpen ? reader.el.getBoundingClientRect() : null);
 reader.onSnip = (s) => canvas.addSnippet(s.path, s.width, s.height, s.ref);
 reader.onProgress = (ref, loc) => {
@@ -161,6 +168,7 @@ window.addEventListener('keydown', (e) => {
     if (k === 'z' && !e.shiftKey) { e.preventDefault(); store.undo(); return; }
     if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); store.redo(); return; }
   }
+  if (e.ctrlKey && k === 's' && e.shiftKey) { e.preventDefault(); canvas.exportSelection(); return; }
   if (e.ctrlKey && k === 's') { e.preventDefault(); store.flush(); toast('Saved', 'ok', 1200); return; }
   if (isTyping(e)) return;
   const handled = reader.isOpen && surface === 'reader' ? reader.onKey(e)

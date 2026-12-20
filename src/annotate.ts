@@ -1,4 +1,6 @@
-import { promptBox } from './ui';
+import { floatPanel } from './panels';
+import { exportAnnotations } from './export';
+import { colorPopover, promptBox, toast } from './ui';
 import { store } from './store';
 import type { Anno, AnnoLayer, AnnoTool, GNode, View } from './types';
 import { clamp, h, icon, uid } from './util';
@@ -7,6 +9,8 @@ import { clamp, h, icon, uid } from './util';
 export interface AnnoHost {
   el: HTMLElement;
   world: HTMLElement;
+  /** Layer above the reader with the world's transform (trace mode). */
+  top: HTMLElement;
   view: () => View;
   scope: () => string | null;
   toWorld: (cx: number, cy: number) => { x: number; y: number };
@@ -145,6 +149,9 @@ export class Annotator {
     this.inspector = h('div', { class: 'anno-inspector cv-ui' });
     this.hint = h('div', { class: 'anno-hint' });
     host.el.append(this.rail, this.bar, this.layersEl, this.inspector, this.hint);
+    floatPanel(this.rail, 'annoRail', 'v');
+    floatPanel(this.bar, 'annoBar');
+    floatPanel(this.layersEl, 'annoLayers', 'v');
     this.buildRail();
   }
 
@@ -311,6 +318,11 @@ export class Annotator {
     if (this.sel.size) this.drawSelection();
   }
 
+  /** Draw strokes above the reader (trace mode) or back inside the world. */
+  lift(on: boolean) {
+    (on ? this.host.top : this.host.world).append(this.svg);
+  }
+
   // ───────────────────────── mode + UI ─────────────────────────
 
   setActive(on: boolean) {
@@ -344,6 +356,7 @@ export class Annotator {
       }),
       h('div', { class: 'anno-rail-sep' }),
       h('button', { class: 'anno-tool', title: 'Undo (Ctrl+Z)', onclick: () => store.undo() }, icon('back', 16, 1.6)),
+      h('button', { class: 'anno-tool', title: 'Save as transparent PNG: the selection, or every visible stroke (Ctrl+Shift+S)', onclick: () => this.exportPng() }, icon('save', 16, 1.6)),
       h('button', { class: 'anno-tool', title: 'Done annotating (Esc)', onclick: () => this.setActive(false) }, icon('close', 15, 1.6)),
     );
   }
@@ -372,12 +385,16 @@ export class Annotator {
     return h('span', { class: 'anno-slider' }, r, out);
   }
 
-  private swatches(current: string, pick: (c: string) => void): HTMLElement {
-    const custom = h('input', { type: 'color', class: 'anno-custom', value: /^#[0-9a-f]{6}$/i.test(current) ? current : '#ffffff', title: 'Custom colour' });
-    custom.addEventListener('input', () => pick(custom.value));
+  /** Preset swatches plus a custom colour button; `live` = still dragging in the colour popover. */
+  private swatches(current: string, pick: (c: string, live: boolean) => void): HTMLElement {
+    const preset = COLORS.some((c) => c.toLowerCase() === current.toLowerCase());
+    const custom: HTMLElement = h('button', {
+      class: 'sw round rainbow' + (preset ? '' : ' on'), title: 'Custom colour',
+      onclick: () => colorPopover(custom, /^#[0-9a-f]{6}$/i.test(current) ? current : '#ffffff', (c) => pick(c, true)),
+    }, preset ? '+' : h('span', { class: 'sw-cur', style: { background: current } }));
     return h('span', { class: 'anno-swatches' },
-      ...COLORS.map((c) => h('button', { class: 'sw round' + (c.toLowerCase() === current.toLowerCase() ? ' on' : ''), style: { background: c }, onclick: () => pick(c) })),
-      h('label', { class: 'sw round rainbow', title: 'Custom colour' }, custom, '+'));
+      ...COLORS.map((c) => h('button', { class: 'sw round' + (c.toLowerCase() === current.toLowerCase() ? ' on' : ''), style: { background: c }, onclick: () => pick(c, false) })),
+      custom);
   }
 
   private renderBar() {
@@ -630,13 +647,14 @@ export class Annotator {
     layerSel.addEventListener('keydown', (e) => e.stopPropagation());
     const isShape = list.every((x) => x.tool === 'shape');
     this.inspector.replaceChildren(
-      this.swatches(isShape ? a.fill ?? a.color : a.color, (c) => this.mutate((x) => { if (x.tool === 'shape') { x.fill = c; x.color = c; } else x.color = c; }, true)),
+      this.swatches(isShape ? a.fill ?? a.color : a.color, (c, live) => this.mutate((x) => { if (x.tool === 'shape') { x.fill = c; x.color = c; } else x.color = c; }, !live)),
       h('span', { class: 'sep' }),
       h('span', { class: 'anno-k' }, isShape ? 'Outline' : 'Size'), this.slider(+(a.size * this.xf(a).k).toFixed(1), 0.5, 60, 0.5, (x) => String(x), (val) => this.mutate((x) => { x.size = val / this.xf(x).k; }, false)),
       h('span', { class: 'anno-k' }, 'Opacity'), this.slider(isShape ? a.fillOpacity ?? 0.3 : a.opacity, 0.05, 1, 0.05, (x) => `${Math.round(x * 100)}%`, (val) => this.mutate((x) => { if (x.tool === 'shape') x.fillOpacity = val; else x.opacity = val; }, false)),
       h('span', { class: 'sep' }),
       layerSel,
       h('button', { class: 'btn xs', title: 'Duplicate (Ctrl+D)', onclick: () => this.duplicate() }, '⧉'),
+      h('button', { class: 'btn xs', title: 'Save as transparent PNG (Ctrl+Shift+S)', onclick: () => this.exportPng() }, icon('save', 13, 1.6)),
       h('button', { class: 'btn xs danger', title: 'Delete (Del)', onclick: () => this.deleteSelected() }, icon('trash', 13, 1.6)),
       ...(a.anchor ? [h('span', { class: 'chip', title: 'Moves with the node beneath it' }, 'pinned')] : []),
     );
@@ -659,6 +677,47 @@ export class Annotator {
   }
   private mutating = false;
   private mutTimer = 0;
+
+  /** Any visible strokes on this canvas? */
+  hasStrokes(): boolean {
+    return !!store.p && this.visible().length > 0;
+  }
+
+  private visible(): Anno[] {
+    return this.annos.filter((a) => this.inScope(a) && this.layers[clamp(a.layer, 0, 2)].visible);
+  }
+
+  /** SVG document of `list` showing world box `b`, sized w×h (layer opacity applied). */
+  private svgDoc(list: Anno[], b: Box, w: number, hgt: number): string {
+    const ser = new XMLSerializer();
+    const body = [0, 1, 2].map((i) => {
+      const own = list.filter((a) => clamp(a.layer, 0, 2) === i);
+      if (!own.length) return '';
+      const strokes = own.map((a) => { const g = this.pathFor(a); this.placeOne(a, g); return ser.serializeToString(g); });
+      return `<g opacity="${this.layers[i].opacity}">${strokes.join('')}</g>`;
+    }).join('');
+    return `<svg xmlns="${SVGNS}" width="${w}" height="${hgt}" viewBox="${b.x} ${b.y} ${b.w} ${b.h}" preserveAspectRatio="none">${body}</svg>`;
+  }
+
+  /** Visible strokes touching world rect `r` (e.g. an image), rendered over exactly that rect; null if none. */
+  overlay(r: Box): { count: number; svg: (w: number, hgt: number) => string } | null {
+    const list = this.visible().filter((a) => {
+      const b = this.bounds([a]);
+      return b.x < r.x + r.w && b.x + b.w > r.x && b.y < r.y + r.h && b.y + b.h > r.y;
+    });
+    return list.length ? { count: list.length, svg: (w, hgt) => this.svgDoc(list, r, w, hgt) } : null;
+  }
+
+  /** Save the selected strokes (or every visible one on this canvas) as a transparent PNG. */
+  exportPng() {
+    let list = this.selected();
+    if (!list.length) list = this.visible();
+    if (!list.length) { toast('No annotations to save on this canvas'); return; }
+    const b0 = this.bounds(list);
+    const pad = 4;
+    const b = { x: b0.x - pad, y: b0.y - pad, w: b0.w + pad * 2, h: b0.h + pad * 2 };
+    exportAnnotations((w, hgt) => this.svgDoc(list, b, w, hgt), b.w, b.h, list.length);
+  }
 
   private duplicate() {
     const list = this.selected();

@@ -16,7 +16,7 @@ export interface SnipResult { path: string; width: number; height: number; ref: 
 
 const BADGE: Record<string, string> = { pdf: 'PDF', epub: 'EPUB', cbz: 'CBZ' };
 
-function loadState(): { rect?: { x: number; y: number; w: number; h: number }; tabs?: { doc: DocRef; loc: DocLocation }[]; active?: number } {
+function loadState(): { rect?: { x: number; y: number; w: number; h: number }; tabs?: { doc: DocRef; loc: DocLocation }[]; active?: number; opacity?: number } {
   try { return JSON.parse(localStorage.getItem('tg.reader') ?? '{}'); } catch { return {}; }
 }
 
@@ -29,6 +29,8 @@ export class Reader {
   onSnip: (s: SnipResult) => void = () => {};
   /** Reading position moved (to save progress on the doc). */
   onProgress: (doc: DocRef, loc: DocLocation) => void = () => {};
+  /** Trace mode on/off: a PDF shown below 100% opacity. */
+  onTrace: (on: boolean) => void = () => {};
 
   private tabsEl: HTMLElement;
   private body: HTMLElement;
@@ -47,6 +49,10 @@ export class Reader {
   private snipping = false;
   private saveTimer = 0;
   private progressTimer = 0;
+  /** Page opacity for PDFs; below 1 the reader is in trace mode. */
+  private opacity = 1;
+  private tracing = false;
+  private opCtl: HTMLElement;
 
   constructor(private host: HTMLElement) {
     this.tabsEl = h('div', { class: 'rd-tabs' });
@@ -54,6 +60,7 @@ export class Reader {
       h('div', { class: 'rd-brand' }, icon('book', 14), h('span', null, 'READER')),
       this.tabsEl,
       h('button', { class: 'rd-tab add', title: 'Open a document', onclick: (e: MouseEvent) => this.openMenu(e.currentTarget as HTMLElement) }, '+'),
+      h('span', { class: 'rd-trace-chip', title: 'Trace mode: the page is see-through; with Annotate on, strokes go onto the canvas' }, 'TRACE'),
       h('div', { class: 'grow rd-drag' }),
       h('button', { class: 'ib sm', title: 'Minimise', onclick: () => this.minimise() }, icon('min', 13, 1.4)),
       h('button', { class: 'ib sm', title: 'Close reader (R)', onclick: () => this.hide() }, icon('close', 13, 1.4)),
@@ -69,6 +76,11 @@ export class Reader {
     this.zoomLabel = h('span', { class: 'chip rd-zoom' }, '100%');
     this.snipBtn = h('button', { class: 'tool', title: 'Screenshot a region onto the canvas (S)', onclick: () => this.setSnip(!this.snipping) },
       icon('snip', 13, 1.6), 'Screenshot', h('span', { class: 'kbd-l' }, 'S'));
+    const opLabel = h('span', { class: 'chip rd-op-val' }, '100%');
+    const opRange = h('input', { type: 'range', class: 'anno-range', min: '0.1', max: '1', step: '0.05', value: '1' });
+    opRange.addEventListener('input', () => this.setOpacity(+opRange.value));
+    opRange.addEventListener('keydown', (e) => e.stopPropagation());
+    this.opCtl = h('span', { class: 'rd-op', title: 'Page opacity: below 100% the page turns see-through, so you can trace it with Annotate' }, icon('opacity', 14, 1.4), opRange, opLabel);
     const toolbar = h('div', { class: 'rd-toolbar' },
       h('button', { class: 'tool', onclick: (e: MouseEvent) => this.openMenu(e.currentTarget as HTMLElement) }, icon('folder', 13, 1.5), 'Open ▾'),
       h('span', { class: 'sep' }),
@@ -80,6 +92,7 @@ export class Reader {
       this.zoomLabel,
       h('button', { class: 'ib sm', title: 'Zoom in', onclick: () => this.zoomBy(1.2) }, '+'),
       h('button', { class: 'tool ghost', onclick: () => this.active?.view?.fitWidth() }, 'Fit width'),
+      this.opCtl,
       h('div', { class: 'grow' }),
       this.snipBtn,
     );
@@ -114,6 +127,7 @@ export class Reader {
     const st = loadState();
     const r = st.rect;
     if (r) Object.assign(this.el.style, { left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px' });
+    this.setOpacity(clamp(st.opacity ?? 1, 0.1, 1));
     for (const t of st.tabs ?? []) this.addTab(t.doc, t.loc, false);
     if (this.tabs.length) this.activate(this.tabs[clamp(st.active ?? 0, 0, this.tabs.length - 1)]);
     this.syncChrome();
@@ -126,6 +140,7 @@ export class Reader {
     this.el.classList.add('open');
     this.pill.classList.remove('on');
     this.keepInside();
+    this.syncTrace();
     this.el.focus({ preventScroll: true });
   }
 
@@ -134,6 +149,7 @@ export class Reader {
     this.setSnip(false);
     this.el.classList.remove('open');
     this.pill.classList.remove('on');
+    this.syncTrace();
   }
 
   toggle() { if (this.isOpen) this.hide(); else this.show(); }
@@ -191,6 +207,7 @@ export class Reader {
           rect: { x: this.el.offsetLeft, y: this.el.offsetTop, w: this.el.offsetWidth, h: this.el.offsetHeight },
           tabs: this.tabs.map((t) => ({ doc: t.doc, loc: t.view?.location() ?? t.loc })),
           active: this.active ? this.tabs.indexOf(this.active) : 0,
+          opacity: this.opacity,
         }));
       } catch { /* storage unavailable */ }
     }, 300);
@@ -274,7 +291,30 @@ export class Reader {
     }, 600);
   }
 
+  private setOpacity(v: number) {
+    this.opacity = v;
+    this.el.style.setProperty('--rd-op', String(v));
+    this.opCtl.querySelector<HTMLInputElement>('input')!.value = String(v);
+    this.opCtl.querySelector('.rd-op-val')!.textContent = Math.round(v * 100) + '%';
+    this.opCtl.classList.toggle('on', v < 1);
+    this.syncTrace();
+    this.save();
+  }
+
+  /** Trace mode = the reader is showing a PDF below 100% opacity. */
+  private syncTrace() {
+    const pdf = this.active?.doc.format === 'pdf';
+    this.opCtl.style.display = pdf ? '' : 'none';
+    const on = this.isOpen && pdf && this.opacity < 1;
+    this.el.classList.toggle('trace', on);
+    if (on !== this.tracing) { this.tracing = on; this.onTrace(on); }
+  }
+
+  /** Annotation mode is on: while tracing, pointer input passes through the page to the canvas. */
+  setPassThrough(on: boolean) { this.el.classList.toggle('pass', on); }
+
   private syncChrome() {
+    this.syncTrace();
     const v = this.active?.view;
     this.empty.style.display = this.tabs.length ? 'none' : '';
     this.el.classList.toggle('has-doc', !!this.tabs.length);
