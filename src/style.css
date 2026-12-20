@@ -130,7 +130,20 @@ input, select { font: inherit; color: inherit; }
 .frame.drop { background: color-mix(in srgb, var(--c) 14%, transparent); border-color: var(--c); }
 .frame-title { position: absolute; bottom: 100%; left: 2px; padding-bottom: 8px; display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; white-space: nowrap; color: color-mix(in srgb, var(--c) 70%, white); cursor: move; }
 .frame-title .dot { background: var(--c); }
-.frame > .rs { position: absolute; right: -6px; bottom: -6px; width: 14px; height: 14px; cursor: nwse-resize; }
+.frame > .fh { position: absolute; z-index: 1; }
+.frame > .fh.n, .frame > .fh.s { left: 14px; right: 14px; height: 12px; cursor: ns-resize; }
+.frame > .fh.e, .frame > .fh.w { top: 14px; bottom: 14px; width: 12px; cursor: ew-resize; }
+.frame > .fh.n { top: -6px; } .frame > .fh.s { bottom: -6px; } .frame > .fh.e { right: -6px; } .frame > .fh.w { left: -6px; }
+.frame > .fh.nw, .frame > .fh.ne, .frame > .fh.se, .frame > .fh.sw { width: 16px; height: 16px; }
+.frame > .fh.nw { left: -8px; top: -8px; cursor: nwse-resize; } .frame > .fh.se { right: -8px; bottom: -8px; cursor: nwse-resize; }
+.frame > .fh.ne { right: -8px; top: -8px; cursor: nesw-resize; } .frame > .fh.sw { left: -8px; bottom: -8px; cursor: nesw-resize; }
+/* visible grips on hover / when selected */
+.frame > .fh::after { content: ''; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--tx); border-radius: 2px; opacity: 0; transition: opacity .12s; pointer-events: none; }
+.frame > .fh.nw::after, .frame > .fh.ne::after, .frame > .fh.se::after, .frame > .fh.sw::after { width: 10px; height: 10px; border-radius: 3px; box-shadow: 0 0 0 2px var(--cv); }
+.frame > .fh.n::after, .frame > .fh.s::after { width: 26px; height: 4px; }
+.frame > .fh.e::after, .frame > .fh.w::after { width: 4px; height: 26px; }
+.frame:hover > .fh::after { opacity: .55; }
+.frame.sel > .fh::after { opacity: 1; }
 
 .node { position: absolute; border-radius: 10px; }
 .node .card { position: relative; background: var(--card, var(--p2)); border: 1px solid var(--card-ln, var(--ln2)); border-radius: 10px; overflow: hidden; transition: border-color .12s; }

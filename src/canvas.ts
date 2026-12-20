@@ -68,6 +68,42 @@ async function askPlacement(count: number): Promise<Placement | null> {
   return r as Placement;
 }
 
+/** A box that can be shoved; x / y read live so moves are seen immediately. */
+interface SBox { readonly x: number; readonly y: number; readonly w: number; readonly h: number; move: (dx: number, dy: number) => void }
+
+const overlaps = (a: SBox, b: SBox, gap: number) =>
+  a.x < b.x + b.w + gap && a.x + a.w + gap > b.x && a.y < b.y + b.h + gap && a.y + a.h + gap > b.y;
+
+/**
+ * Push `movable` boxes until none overlaps a fixed box or each other. With `dir`, boxes only move that way
+ * (so things keep their order); without, each moves out along its shortest way, away from `origin`.
+ * Boxes nearest the origin settle first, so pushes cascade outwards.
+ */
+function settle(fixed: SBox[], movable: SBox[], dir: { x: number; y: number } | null, origin: { x: number; y: number }, gap: number) {
+  const dist = (b: SBox) => dir ? (b.x + b.w / 2 - origin.x) * dir.x + (b.y + b.h / 2 - origin.y) * dir.y : Math.hypot(b.x + b.w / 2 - origin.x, b.y + b.h / 2 - origin.y);
+  const order = [...movable].sort((a, b) => dist(a) - dist(b));
+  const placed = [...fixed];
+  for (const b of order) {
+    for (let guard = 0; guard < 400; guard++) {
+      const a = placed.find((o) => overlaps(o, b, gap));
+      if (!a) break;
+      if (dir) {
+        const dx = dir.x > 0 ? a.x + a.w + gap - b.x : dir.x < 0 ? a.x - gap - (b.x + b.w) : 0;
+        const dy = dir.y > 0 ? a.y + a.h + gap - b.y : dir.y < 0 ? a.y - gap - (b.y + b.h) : 0;
+        b.move(dx, dy);
+      } else {
+        // out along the axis that needs the smallest move, on the side facing away from the origin
+        const right = a.x + a.w + gap - b.x, left = a.x - gap - (b.x + b.w);
+        const down = a.y + a.h + gap - b.y, up = a.y - gap - (b.y + b.h);
+        const cx = b.x + b.w / 2 - origin.x, cy = b.y + b.h / 2 - origin.y;
+        const mx = cx >= 0 ? right : left, my = cy >= 0 ? down : up;
+        if (Math.abs(mx) <= Math.abs(my)) b.move(mx, 0); else b.move(0, my);
+      }
+    }
+    placed.push(b);
+  }
+}
+
 interface Editing { id: string; cleanup: () => void; bar: HTMLElement; cp: boolean }
 
 export class CanvasView {
@@ -666,7 +702,7 @@ export class CanvasView {
   private buildFrame(f: GFrame): HTMLElement {
     const el = h('div', { class: 'frame', dataset: { id: f.id } },
       h('div', { class: 'frame-title' }, h('span', { class: 'dot' }), h('span', { class: 'ft-text' }, f.title)),
-      h('div', { class: 'rs' }),
+      ...['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map((d) => h('div', { class: `fh ${d}`, dataset: { h: d } })),
     );
     this.styleFrame(el, f);
     this.fvs.set(f.id, el);
@@ -987,10 +1023,8 @@ export class CanvasView {
     const linkG = t.closest('[data-link]');
 
     if (t.classList.contains('port') && nodeEl) return this.startLink(e, nodeEl.dataset.id!);
-    if (t.classList.contains('rs')) {
-      if (nodeEl) return this.startResizeNode(e, nodeEl.dataset.id!);
-      if (frameEl) return this.startResizeFrame(e, frameEl.dataset.id!);
-    }
+    if (t.classList.contains('rs') && nodeEl) return this.startResizeNode(e, nodeEl.dataset.id!);
+    if (t.classList.contains('fh') && frameEl) return this.startResizeFrame(e, frameEl.dataset.id!, t.dataset.h!);
     const id = nodeEl?.dataset.id ?? frameEl?.dataset.id;
     if (id) {
       const wasSel = this.sel.has(id);
@@ -1091,15 +1125,20 @@ export class CanvasView {
     }, (_ev, moved) => { if (moved) store.commit('graph'); });
   }
 
-  private startResizeFrame(e: PointerEvent, id: string) {
+  /** Resize a frame from handle `dir` (n, ne, e, …); the opposite side stays put. */
+  private startResizeFrame(e: PointerEvent, id: string, dir: string) {
     const f = this.frame(id);
     if (!f) return;
-    const w0 = f.w, h0 = f.h;
+    const x0 = f.x, y0 = f.y, w0 = f.w, h0 = f.h;
+    const MIN_W = 160, MIN_H = 100;
     let cp = false;
     this.drag(e, (_ev, dx, dy) => {
       if (!cp) { store.checkpoint(); cp = true; }
-      f.w = Math.max(160, w0 + dx / this.view.z);
-      f.h = Math.max(100, h0 + dy / this.view.z);
+      const wx = dx / this.view.z, wy = dy / this.view.z;
+      if (dir.includes('e')) f.w = Math.max(MIN_W, w0 + wx);
+      if (dir.includes('s')) f.h = Math.max(MIN_H, h0 + wy);
+      if (dir.includes('w')) { f.w = Math.max(MIN_W, w0 - wx); f.x = x0 + w0 - f.w; }
+      if (dir.includes('n')) { f.h = Math.max(MIN_H, h0 - wy); f.y = y0 + h0 - f.h; }
       this.styleFrame(this.fvs.get(id)!, f);
     }, (_ev, moved) => {
       if (!moved) return;
@@ -1332,8 +1371,7 @@ export class CanvasView {
         for (const n of kids) { n.x += dx; n.y += dy; }
         for (const f of frames) { f.x += dx; f.y += dy; }
       }
-      if (where === 'right' || where === 'below') this.makeRoom(g, kids, frames);
-      else this.pushAside(g, kids, frames, where);
+      this.settleAfterExplode(g, kids, frames, where);
       // the video links to each clip / still, and each links back to the video
       for (const n of kids) {
         if (n.kind !== 'clip' && n.kind !== 'image') continue;
@@ -1352,91 +1390,58 @@ export class CanvasView {
     toast(`Exploded ${kids.length} item${kids.length === 1 ? '' : 's'} ${where === 'around' ? 'around' : where === 'left' || where === 'right' ? `to the ${where} of` : where} the video`, 'ok');
   }
 
-  /** Left / above / around: move whatever the spilled items now cover out of the way, and grow the host frame. */
-  private pushAside(g: GNode, kids: GNode[], innerFrames: GFrame[], where: Placement) {
-    const p = this.p;
-    const GAP = 44;
-    const moved = new Set<string>([...kids.map((n) => n.id), ...innerFrames.map((f) => f.id), g.id]);
-    const boxOf = (n: GNode) => ({ x: n.x, y: n.y, w: this.nvs.get(n.id)?.bw ?? n.w, h: this.nvs.get(n.id)?.bh ?? n.h + 60 });
-    const boxes = [...kids.map(boxOf), ...innerFrames.map((f) => ({ x: f.x, y: f.y, w: f.w, h: f.h }))];
-    const hit = (a: { x: number; y: number; w: number; h: number }) => boxes.some((b) => a.x < b.x + b.w + GAP && a.x + a.w + GAP > b.x && a.y < b.y + b.h + GAP && a.y + a.h + GAP > b.y);
-    const cx = g.x + g.w / 2, cy = g.y + g.h / 2;
-    for (const n of p.graph.nodes) {
-      if (moved.has(n.id) || n.parent !== g.parent || (n.frameId ?? null) !== (g.frameId ?? null)) continue;
-      const b = boxOf(n);
-      if (!hit(b)) continue;
-      // shove it further out in the direction it already lies from the video
-      const ux = where === 'left' ? -1 : where === 'above' ? 0 : Math.sign(b.x + b.w / 2 - cx) || 1;
-      const uy = where === 'above' ? -1 : where === 'left' ? 0 : Math.sign(b.y + b.h / 2 - cy) || 1;
-      for (let k = 0; k < 60 && hit(boxOf(n)); k++) { n.x += ux * 40; n.y += uy * 40; }
-    }
-    const host = g.frameId ? p.graph.frames.find((f) => f.id === g.frameId) : null;
-    if (!host) return;
-    const all = p.graph.nodes.filter((n) => n.frameId === host.id && n.parent === g.parent).map(boxOf);
-    if (!all.length) return;
-    const x0 = Math.min(host.x, ...all.map((b) => b.x - GAP * 0.65));
-    const y0 = Math.min(host.y, ...all.map((b) => b.y - GAP * 0.65 - 30));
-    const x1 = Math.max(host.x + host.w, ...all.map((b) => b.x + b.w + GAP * 0.65));
-    const y1 = Math.max(host.y + host.h, ...all.map((b) => b.y + b.h + GAP * 0.65));
-    Object.assign(host, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
-  }
-
   /**
-   * After exploding group `g`, push neighbours right/down so the spilled clips don't overlap them,
-   * and grow the host frame to contain them.
+   * After an explode: nothing may overlap. Inside the video's frame, nodes the spilled items landed on are
+   * pushed away (in the explode direction, cascading) and the frame grows to fit; then, in the scope,
+   * whole frames (with their nodes) and loose nodes are pushed the same way.
    */
-  private makeRoom(g: GNode, kids: GNode[], innerFrames: GFrame[]) {
+  private settleAfterExplode(g: GNode, kids: GNode[], innerFrames: GFrame[], where: Placement) {
     const p = this.p;
-    const GAP = 44;
-    const est = (n: GNode) => n.y + n.h + 40 + (n.kind === 'clip' ? (store.strip(n.stripId)?.infos.filter((i) => i.html).length ?? 0) * 56 : 80);
-    const moved = new Set<string>([...kids.map((n) => n.id), ...innerFrames.map((f) => f.id), g.id]);
-    const right = Math.max(...kids.map((n) => n.x + n.w), ...innerFrames.map((f) => f.x + f.w));
-    const bottom = Math.max(...kids.map(est), ...innerFrames.map((f) => f.y + f.h));
-    const gw = this.nvs.get(g.id)?.bw ?? g.w;
-    const gh = this.nvs.get(g.id)?.bh ?? g.h + 48;
-    const dx = Math.max(0, right - (g.x + gw));
-    const dy = Math.max(0, bottom - (g.y + gh));
-    const vOverlap = (y: number, h: number) => y < bottom && y + h > g.y;
-    const hOverlap = (x: number, w: number) => x < right && x + w > g.x;
-    const nodeH = (n: GNode) => this.nvs.get(n.id)?.bh ?? n.h + 60;
-    const nodeW = (n: GNode) => this.nvs.get(n.id)?.bw ?? n.w;
-
-    // 1. siblings in the same container (host frame, or loose in the scope)
-    for (const n of p.graph.nodes) {
-      if (moved.has(n.id) || n.parent !== g.parent || (n.frameId ?? null) !== (g.frameId ?? null)) continue;
-      if (n.x >= g.x + gw - 1 && vOverlap(n.y, nodeH(n))) { n.x += dx; continue; }
-      if (n.y >= g.y + gh - 1 && hOverlap(n.x, nodeW(n))) n.y += dy;
-    }
-
-    // 2. the host frame grows; everything beside / below it in the scope shifts by the growth
-    const host = g.frameId ? p.graph.frames.find((f) => f.id === g.frameId) : null;
-    if (!host) return;
-    const oldR = host.x + host.w;
-    const oldB = host.y + host.h;
-    let maxR = host.x, maxB = host.y;
-    for (const n of p.graph.nodes) {
-      if (n.frameId !== host.id || n.parent !== g.parent) continue;
-      maxR = Math.max(maxR, n.x + nodeW(n));
-      maxB = Math.max(maxB, moved.has(n.id) ? est(n) : n.y + nodeH(n));
-    }
-    host.w = Math.max(host.w, maxR + GAP * 0.65 - host.x);
-    host.h = Math.max(host.h, maxB + GAP * 0.65 - host.y);
-    const gx = host.x + host.w - oldR;
-    const gy = host.y + host.h - oldB;
-    const shift = (f: GFrame, sx: number, sy: number) => {
-      f.x += sx; f.y += sy;
-      for (const n of p.graph.nodes) if (n.frameId === f.id && n.parent === f.parent) { n.x += sx; n.y += sy; }
+    const GAP = 48;
+    const scope = g.parent;
+    const dir = where === 'right' ? { x: 1, y: 0 } : where === 'left' ? { x: -1, y: 0 } : where === 'below' ? { x: 0, y: 1 } : where === 'above' ? { x: 0, y: -1 } : null;
+    const origin = { x: g.x + g.w / 2, y: g.y + g.h / 2 };
+    const sizeOf = (n: GNode) => {
+      const nv = this.nvs.get(n.id);
+      if (nv) return { w: nv.bw, h: nv.bh };
+      const notes = n.kind === 'clip' ? (store.strip(n.stripId)?.infos.filter((i) => i.html).length ?? 0) * 56 : 0;
+      return { w: n.w, h: n.kind === 'text' ? Math.max(n.h, 140) : n.h + (n.kind === 'image' ? 30 : 64) + notes };
     };
-    for (const f of p.graph.frames) {
-      if (f === host || f.parent !== host.parent || moved.has(f.id)) continue;
-      if (gx > 0 && f.x >= oldR - 1 && f.y < host.y + host.h && f.y + f.h > host.y) shift(f, gx, 0);
-      else if (gy > 0 && f.y >= oldB - 1 && f.x < host.x + host.w && f.x + f.w > host.x) shift(f, 0, gy);
+    const nodeBox = (n: GNode): SBox => {
+      const s = sizeOf(n);
+      return { get x() { return n.x; }, get y() { return n.y; }, w: s.w, h: s.h, move: (dx, dy) => { n.x += dx; n.y += dy; } };
+    };
+    const frameBox = (f: GFrame): SBox => ({
+      get x() { return f.x; }, get y() { return f.y - 34; }, get w() { return f.w; }, get h() { return f.h + 34; },
+      move: (dx, dy) => {
+        f.x += dx; f.y += dy;
+        for (const n of p.graph.nodes) if (n.frameId === f.id && n.parent === f.parent) { n.x += dx; n.y += dy; }
+      },
+    });
+    const fixedIds = new Set([g.id, ...kids.map((n) => n.id)]);
+    const innerIds = new Set(innerFrames.map((f) => f.id));
+
+    // 1. inside the video's frame
+    const host = g.frameId ? p.graph.frames.find((f) => f.id === g.frameId) : undefined;
+    if (host) {
+      const members = p.graph.nodes.filter((n) => n.parent === scope && n.frameId === host.id);
+      settle(members.filter((n) => fixedIds.has(n.id)).map(nodeBox), members.filter((n) => !fixedIds.has(n.id)).map(nodeBox), dir, origin, GAP);
+      const boxes = members.map(nodeBox);
+      const pad = GAP * 0.65;
+      const x0 = Math.min(host.x, ...boxes.map((b) => b.x - pad));
+      const y0 = Math.min(host.y, ...boxes.map((b) => b.y - pad));
+      const x1 = Math.max(host.x + host.w, ...boxes.map((b) => b.x + b.w + pad));
+      const y1 = Math.max(host.y + host.h, ...boxes.map((b) => b.y + b.h + pad));
+      Object.assign(host, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
     }
-    for (const n of p.graph.nodes) {
-      if (n.frameId || n.parent !== host.parent || moved.has(n.id)) continue;
-      if (gx > 0 && n.x >= oldR - 1 && n.y < host.y + host.h && n.y + nodeH(n) > host.y) n.x += gx;
-      else if (gy > 0 && n.y >= oldB - 1 && n.x < host.x + host.w && n.x + nodeW(n) > host.x) n.y += gy;
-    }
+
+    // 2. the scope: frames as units, loose nodes on their own
+    const frames = p.graph.frames.filter((f) => f.parent === scope);
+    const loose = p.graph.nodes.filter((n) => n.parent === scope && !n.frameId);
+    const fixed: SBox[] = [], movable: SBox[] = [];
+    for (const f of frames) (f === host || innerIds.has(f.id) ? fixed : movable).push(frameBox(f));
+    for (const n of loose) (fixedIds.has(n.id) ? fixed : movable).push(nodeBox(n));
+    settle(fixed, movable, dir, origin, GAP);
   }
 
   regroup(sourceId: string) {
