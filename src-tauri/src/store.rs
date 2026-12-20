@@ -51,10 +51,11 @@ pub fn list_projects(app: AppHandle) -> Result<Vec<Value>, String> {
             _ => 0,
         };
         let docs_kind = p["kind"].as_str() == Some("docs");
+        let (thumbs, thumbs_stale) = if docs_kind { (Vec::new(), false) } else { cached_thumbs(&entry.path(), &p) };
         let previews: Vec<Value> = if docs_kind {
             p["docs"].as_object().map(|o| o.values().filter(|d| d["cover"].is_string()).take(3).map(|d| d["cover"].clone()).collect()).unwrap_or_default()
         } else {
-            p["sources"].as_object().map(|o| o.values().take(4).map(|s| s["proxy"].as_str().map(Value::from).unwrap_or_else(|| s["path"].clone())).collect()).unwrap_or_default()
+            thumbs.into_iter().map(Value::from).collect()
         };
         out.push(json!({
             "id": p["id"], "name": p["name"], "created": p["created"], "modified": modified,
@@ -63,10 +64,99 @@ pub fn list_projects(app: AppHandle) -> Result<Vec<Value>, String> {
             "previews": previews,
             "kind": if docs_kind { "docs" } else { "video" },
             "docs": count("docs"),
+            "thumbsStale": thumbs_stale,
         }));
     }
     out.sort_by(|a, b| b["modified"].as_u64().cmp(&a["modified"].as_u64()));
     Ok(out)
+}
+
+// ───────────────────────────── shelf thumbnails ─────────────────────────────
+//
+// Video shelf cards show stills of up to four videos. They're small JPGs made once with ffmpeg and kept in
+// the shelf's `thumbs` folder with a manifest; a card keeps showing the last set until a new one is ready.
+
+/// The videos a shelf card shows: (path, frame time, cache key). The key changes when the file does.
+fn thumb_plan(p: &Value) -> Vec<(String, f64, String)> {
+    use std::hash::{Hash, Hasher};
+    let Some(sources) = p["sources"].as_object() else { return Vec::new() };
+    sources
+        .values()
+        .take(4)
+        .filter_map(|s| {
+            let path = s["path"].as_str()?.to_string();
+            let meta = fs::metadata(&path).ok()?;
+            let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let dur = s["duration"].as_f64().unwrap_or(0.0);
+            let t = if dur > 12.0 { 6.0 } else { dur * 0.3 };
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&path, meta.len(), mtime, format!("{t:.2}")).hash(&mut h);
+            Some((path, t, format!("{:016x}", h.finish())))
+        })
+        .collect()
+}
+
+fn plan_key(plan: &[(String, f64, String)]) -> String {
+    plan.iter().map(|x| x.2.as_str()).collect::<Vec<_>>().join("-")
+}
+
+/// Last thumbnails made for a shelf (absolute paths) and whether its videos have changed since.
+fn cached_thumbs(project: &std::path::Path, p: &Value) -> (Vec<String>, bool) {
+    let dir = project.join("thumbs");
+    let manifest: Value = fs::read_to_string(dir.join("thumbs.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let files: Vec<String> = manifest["files"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str()).map(|f| dir.join(f)).filter(|f| f.exists()).map(|f| f.to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    let plan = thumb_plan(p);
+    let stale = manifest["key"].as_str() != Some(plan_key(&plan).as_str()) && !plan.is_empty();
+    (files, stale)
+}
+
+/// (Re)make a shelf's card thumbnails; returns their paths. Unchanged videos reuse their existing still.
+#[tauri::command]
+pub async fn make_shelf_thumbs(app: AppHandle, id: String) -> Result<Vec<String>, String> {
+    let project = project_dir(&app, &id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let p: Value = serde_json::from_str(&fs::read_to_string(project.join("project.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let dir = project.join("thumbs");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let plan = thumb_plan(&p);
+        let mut files = Vec::new();
+        for (path, t, key) in &plan {
+            let name = format!("{key}.jpg");
+            let out = dir.join(&name);
+            // damaged starts are common: fall back to the first frame
+            for at in [*t, 0.0] {
+                if out.exists() {
+                    break;
+                }
+                let _ = crate::media::ffmpeg()
+                    .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &format!("{at:.2}")])
+                    .arg("-i")
+                    .arg(path)
+                    .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4"])
+                    .arg(&out)
+                    .output();
+            }
+            if out.exists() {
+                files.push(name);
+            }
+        }
+        fs::write(dir.join("thumbs.json"), json!({ "key": plan_key(&plan), "files": files }).to_string()).map_err(|e| e.to_string())?;
+        // drop stills no longer shown
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.ends_with(".jpg") && !files.contains(&n) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        Ok(files.iter().map(|f| dir.join(f).to_string_lossy().into_owned()).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

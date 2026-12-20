@@ -14,6 +14,7 @@ fn main() {
             store::save_project,
             store::delete_project,
             store::save_asset,
+            store::make_shelf_thumbs,
             store::get_settings,
             store::set_settings,
             media::scan_paths,

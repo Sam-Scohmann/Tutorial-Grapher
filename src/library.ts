@@ -116,13 +116,8 @@ export class LibraryView {
         style: { left: pos[i] + 'px', transform: `rotate(${rot[i]}deg)`, zIndex: i === 1 ? '2' : '1' },
       })));
     } else {
-      visual = h('div', { class: 'mosaic' }, ...[0, 1, 2, 3].map((i) => {
-        const path = p.previews?.[i];
-        if (!path) return h('div', { class: 'tile' });
-        const v = h('video', { muted: true, preload: 'metadata', src: fileUrl(path) + '#t=6' });
-        v.muted = true;
-        return h('div', { class: 'tile' }, v);
-      }));
+      visual = h('div', { class: 'mosaic' }, ...this.tiles(p.previews ?? []));
+      if (p.thumbsStale) this.refreshThumbs(p);
     }
     const meta = docs
       ? `${p.docs ?? 0} document${p.docs === 1 ? '' : 's'}`
@@ -142,6 +137,33 @@ export class LibraryView {
     el.addEventListener('pointerdown', (e) => this.dragShelf(e, p, el));
     return el;
   }
+
+  /** Cached stills for a video shelf's mosaic. */
+  private tiles(paths: string[]): HTMLElement[] {
+    return [0, 1, 2, 3].map((i) => h('div', { class: 'tile' },
+      paths[i] ? h('img', { src: fileUrl(paths[i]), alt: '', draggable: false }) : null));
+  }
+
+  /** The shelf's videos changed: make new stills in the background, keep the old ones until they've loaded. */
+  private refreshThumbs(p: ProjectSummary) {
+    if (this.thumbJobs.has(p.id)) return;
+    this.thumbJobs.add(p.id);
+    this.thumbQueue = this.thumbQueue.then(async () => {
+      try {
+        const paths = await api.makeShelfThumbs(p.id);
+        await Promise.all(paths.map((f) => { const img = new Image(); img.src = fileUrl(f); return img.decode().catch(() => {}); }));
+        const cur = this.shelves.get(p.id);
+        if (cur) { cur.previews = paths; cur.thumbsStale = false; }
+        this.groupsEl.querySelector(`.shelf[data-id="${p.id}"] .mosaic`)?.replaceChildren(...this.tiles(paths));
+      } catch (e) {
+        console.warn('shelf thumbnails failed', p.id, e);
+      } finally {
+        this.thumbJobs.delete(p.id);
+      }
+    });
+  }
+  private thumbJobs = new Set<string>();
+  private thumbQueue: Promise<void> = Promise.resolve();
 
   // ───────────────────────── drag & drop ─────────────────────────
 

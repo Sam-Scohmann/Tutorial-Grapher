@@ -28,6 +28,7 @@ export const api = {
   loadProject: (id: string) => invoke<Project>('load_project', { id }),
   saveProject: (p: Project) => invoke<void>('save_project', { id: p.id, data: p }),
   deleteProject: (id: string) => invoke<void>('delete_project', { id }),
+  makeShelfThumbs: (id: string) => invoke<string[]>('make_shelf_thumbs', { id }),
   scanPaths: (paths: string[]) => invoke<ScannedChapter[]>('scan_paths', { paths }),
   generateClips: (projectId: string, jobs: ClipJob[]) => invoke<void>('generate_clips', { projectId, jobs }),
   ffmpegInfo: () => invoke<string>('ffmpeg_info'),

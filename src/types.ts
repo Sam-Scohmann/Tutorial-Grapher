@@ -176,4 +176,6 @@ export interface ProjectSummary {
   previews: string[];
   kind?: "video" | "docs";
   docs?: number;
+  /** Video shelves: the shelf's videos changed since `previews` (cached stills) were made. */
+  thumbsStale?: boolean;
 }
