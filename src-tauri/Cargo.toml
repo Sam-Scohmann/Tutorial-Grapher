@@ -1,6 +1,6 @@
 [package]
 name = "tutorial-grapher"
-version = "0.3.0"
+version = "0.4.0"
 description = "Tutorial Grapher — turn video tutorials into a playable knowledge graph"
 edition = "2021"
 
